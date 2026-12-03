@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file>assets/qshot.svg</file>
+    </qresource>
+</RCC>

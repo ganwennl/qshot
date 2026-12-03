@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg)"/>
+  <!-- Crop corners & frame -->
+  <path d="M68 44 V172 C68 180.8 75.2 188 84 188 H212" fill="none" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M44 68 H172 C180.8 68 188 75.2 188 84 V212" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- QQ-style annotation arrow accent -->
+  <path d="M98 158 L154 102" fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round"/>
+  <polygon points="164,92 130,98 158,126" fill="url(#accent)"/>
+</svg>
