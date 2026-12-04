@@ -247,6 +247,22 @@ bool AppConfig::applyDesktopIntegration(QString *errorOut) const {
 }
 
 bool AppConfig::syncAutostartFile(QString *errorOut) const {
+    const QString systemdService = QDir::home().filePath(QStringLiteral(".config/systemd/user/qshot.service"));
+    if (QFile::exists(systemdService)) {
+        QProcess systemctl;
+        systemctl.start(QStringLiteral("systemctl"),
+                        {QStringLiteral("--user"),
+                         autostart ? QStringLiteral("enable") : QStringLiteral("disable"),
+                         QStringLiteral("qshot.service")});
+        systemctl.waitForFinished(2000);
+        // Remove duplicate XDG autostart desktop file when managed by systemd user service
+        const QString dupDesktop = QDir::home().filePath(QStringLiteral(".config/autostart/qshot.desktop"));
+        if (QFile::exists(dupDesktop)) {
+            QFile::remove(dupDesktop);
+        }
+        return true;
+    }
+
     const QString autostartDir = QDir::home().filePath(QStringLiteral(".config/autostart"));
     const QString desktopPath = QDir(autostartDir).filePath(QStringLiteral("qshot.desktop"));
     if (!autostart) {
@@ -272,8 +288,9 @@ bool AppConfig::syncAutostartFile(QString *errorOut) const {
         "Comment=QQ 风格截图、马赛克、箭头文字标注与贴图工具\n"
         "Exec=%1 --daemon\n"
         "Icon=qshot\n"
+        "StartupWMClass=qshot\n"
         "Terminal=false\n"
-        "Categories=Utility;Graphics;\n"
+        "Categories=Utility;\n"
         "StartupNotify=false\n"
         "X-GNOME-Autostart-enabled=true\n").arg(cmd);
     file.write(content.toUtf8());

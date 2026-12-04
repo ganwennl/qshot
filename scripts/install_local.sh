@@ -10,15 +10,18 @@ cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
 mkdir -p "${HOME}/.local/bin" \
          "${HOME}/.local/share/applications" \
-         "${HOME}/.local/share/icons/hicolor/scalable/apps"
+         "${HOME}/.local/share/icons/hicolor/scalable/apps" \
+         "${HOME}/.config/systemd/user"
 
+systemctl --user stop qshot.service >/dev/null 2>&1 || true
 if [[ -x "${HOME}/.local/bin/qshot" ]]; then
     "${HOME}/.local/bin/qshot" quit >/dev/null 2>&1 || true
-    sleep 0.2
 fi
 
 install -m 0755 "${BUILD_DIR}/qshot" "${HOME}/.local/bin/qshot"
 install -m 0644 "${PROJECT_DIR}/assets/qshot.svg" "${HOME}/.local/share/icons/hicolor/scalable/apps/qshot.svg"
+
+QT_QPA_PLATFORM=offscreen "${HOME}/.local/bin/qshot" --render-icons "${HOME}/.local/share/icons/hicolor"
 
 cat > "${HOME}/.local/share/applications/qshot.desktop" <<EOF
 [Desktop Entry]
@@ -31,14 +34,16 @@ Comment=Screenshot, mosaic, arrow, text annotation and desktop pin tool
 Comment[zh_CN]=支持全局快捷键、窗口识别、马赛克、箭头文字标注与桌面贴图
 Exec=${HOME}/.local/bin/qshot gui
 Icon=qshot
+StartupWMClass=qshot
 Terminal=false
-Categories=Utility;Graphics;
+Categories=Utility;
+Keywords=screenshot;snip;paste;mosaic;qshot;截图;轻截;贴图;马赛克;
 StartupNotify=false
 Actions=Daemon;Pin;DelayCapture;Settings;
 
 [Desktop Action Daemon]
-Name=启动后台托盘服务
-Exec=${HOME}/.local/bin/qshot --daemon
+Name=重启后台托盘服务
+Exec=systemctl --user restart qshot.service
 
 [Desktop Action Pin]
 Name=剪贴板贴图
@@ -53,9 +58,26 @@ Name=快捷键与偏好设置
 Exec=${HOME}/.local/bin/qshot settings
 EOF
 
+cat > "${HOME}/.config/systemd/user/qshot.service" <<EOF
+[Unit]
+Description=QShot Screenshot & Desktop Pin Daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${HOME}/.local/bin/qshot --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
 update-desktop-database "${HOME}/.local/share/applications" >/dev/null 2>&1 || true
 gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
+systemctl --user daemon-reload
 "${HOME}/.local/bin/qshot" --sync-desktop
-setsid -f "${HOME}/.local/bin/qshot" --daemon </dev/null >/dev/null 2>&1
-echo "QShot 已编译安装并启动后台托盘服务：${HOME}/.local/bin/qshot"
+systemctl --user enable --now qshot.service
+echo "QShot 已编译安装，生成全尺寸图标并启动 systemd 后台托盘服务：${HOME}/.local/bin/qshot"

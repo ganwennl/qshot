@@ -10,13 +10,34 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QMenu>
+#include <QPainter>
+#include <QPixmap>
 #include <QProcess>
 #include <QScreen>
 #include <QStandardPaths>
+#include <QSvgRenderer>
 #include <QTimer>
 #include <QUrl>
 
 namespace qshot {
+
+namespace {
+
+QIcon buildMultiSizeSvgIcon() {
+    QSvgRenderer renderer(QStringLiteral(":/assets/qshot.svg"));
+    QIcon icon;
+    for (int px : {16, 22, 24, 32, 48, 64, 128, 256}) {
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        renderer.render(&p, QRectF(0, 0, px, px));
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
+
+} // namespace
 
 QShotDaemon::QShotDaemon(QObject *parent)
     : QObject(parent), m_config(AppConfig::load()) {
@@ -52,7 +73,9 @@ void QShotDaemon::setupTrayIcon() {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         return;
     }
-    m_trayIcon = new QSystemTrayIcon(QIcon(QStringLiteral(":/assets/qshot.svg")), this);
+    const QIcon fallback = buildMultiSizeSvgIcon();
+    const QIcon trayIcon = QIcon::fromTheme(QStringLiteral("qshot"), fallback);
+    m_trayIcon = new QSystemTrayIcon(trayIcon.isNull() ? fallback : trayIcon, this);
     m_trayIcon->setToolTip(QStringLiteral("QShot 轻截 — 截图 (%1)").arg(
         m_config.captureShortcut.isEmpty() ? QStringLiteral("点击截图") : m_config.captureShortcut));
 

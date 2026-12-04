@@ -7,11 +7,38 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusReply>
+#include <QDir>
+#include <QGuiApplication>
 #include <QIcon>
+#include <QImage>
+#include <QPainter>
 #include <QProcess>
+#include <QSvgRenderer>
 #include <QTimer>
 
 namespace {
+
+bool renderHicolorIcons(const QString &hicolorRoot) {
+    QSvgRenderer renderer(QStringLiteral(":/assets/qshot.svg"));
+    if (!renderer.isValid()) {
+        return false;
+    }
+    for (int px : {16, 22, 24, 32, 48, 64, 96, 128, 256, 512}) {
+        const QString dirPath = QDir(hicolorRoot).filePath(QStringLiteral("%1x%1/apps").arg(px));
+        QDir().mkpath(dirPath);
+        QImage img(px, px, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        {
+            QPainter painter(&img);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            renderer.render(&painter, QRectF(0, 0, px, px));
+        }
+        if (!img.save(QDir(dirPath).filePath(QStringLiteral("qshot.png")), "PNG")) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool sendCommandToRunningDaemon(const QString &method, const QVariantList &args = {}) {
     QDBusConnection bus = QDBusConnection::sessionBus();
@@ -42,7 +69,8 @@ int main(int argc, char *argv[]) {
     app.setApplicationName(QStringLiteral("qshot"));
     app.setApplicationDisplayName(QStringLiteral("QShot 轻截"));
     app.setApplicationVersion(QStringLiteral("1.0.0"));
-    app.setWindowIcon(QIcon(QStringLiteral(":/assets/qshot.svg")));
+    QGuiApplication::setDesktopFileName(QStringLiteral("qshot"));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("qshot"), QIcon(QStringLiteral(":/assets/qshot.svg"))));
     app.setQuitOnLastWindowClosed(false);
 
     QCommandLineParser parser;
@@ -70,12 +98,21 @@ int main(int argc, char *argv[]) {
     QCommandLineOption syncIntegrationOpt(
         QStringLiteral("sync-desktop"),
         QStringLiteral("同步 GNOME 全局快捷键与自启动配置后退出"));
+    QCommandLineOption renderIconsOpt(
+        QStringLiteral("render-icons"),
+        QStringLiteral("生成多尺寸 PNG 应用图标至指定 hicolor 目录"),
+        QStringLiteral("dir"));
 
     parser.addOption(daemonOpt);
     parser.addOption(delayOpt);
     parser.addOption(outputOpt);
     parser.addOption(syncIntegrationOpt);
+    parser.addOption(renderIconsOpt);
     parser.process(app);
+
+    if (parser.isSet(renderIconsOpt)) {
+        return renderHicolorIcons(parser.value(renderIconsOpt)) ? 0 : 1;
+    }
 
     if (parser.isSet(syncIntegrationOpt)) {
         qshot::AppConfig cfg = qshot::AppConfig::load();
