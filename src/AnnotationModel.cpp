@@ -3,6 +3,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QtMath>
+#include <algorithm>
 
 namespace qshot {
 
@@ -53,7 +54,9 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
     if (src.isNull() || physicalBlock <= 1) {
         return src;
     }
-    QImage img = src.convertToFormat(QImage::Format_ARGB32);
+    QImage img = (src.format() == QImage::Format_RGB32 || src.format() == QImage::Format_ARGB32)
+        ? src.copy()
+        : src.convertToFormat(QImage::Format_RGB32);
     const int w = img.width();
     const int h = img.height();
     const int b = qMax(2, physicalBlock);
@@ -62,7 +65,8 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
         const int yEnd = qMin(h, by + b);
         for (int bx = 0; bx < w; bx += b) {
             const int xEnd = qMin(w, bx + b);
-            quint64 sumR = 0, sumG = 0, sumB = 0, count = 0;
+            quint32 sumR = 0, sumG = 0, sumB = 0;
+            const quint32 count = quint32((yEnd - by) * (xEnd - bx));
             for (int y = by; y < yEnd; ++y) {
                 const QRgb *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
                 for (int x = bx; x < xEnd; ++x) {
@@ -70,17 +74,14 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
                     sumR += qRed(px);
                     sumG += qGreen(px);
                     sumB += qBlue(px);
-                    ++count;
                 }
             }
             const QRgb avg = count > 0
-                ? qRgba(int(sumR / count), int(sumG / count), int(sumB / count), 255)
-                : qRgba(0, 0, 0, 255);
+                ? qRgb(int(sumR / count), int(sumG / count), int(sumB / count))
+                : qRgb(0, 0, 0);
             for (int y = by; y < yEnd; ++y) {
                 QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-                for (int x = bx; x < xEnd; ++x) {
-                    line[x] = avg;
-                }
+                std::fill(line + bx, line + xEnd, avg);
             }
         }
     }
@@ -487,10 +488,25 @@ void AnnotationModel::renderSingleItem(QPainter &painter, const AnnotationItem &
             maskPath = stroker.createStroke(strokeCenter);
         }
         if (!maskPath.isEmpty()) {
-            painter.setClipPath(maskPath, Qt::IntersectClip);
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
-            const QImage &pixImg = pixelatedImageForBlock(item.mosaicBlockLogical());
-            painter.drawImage(QRectF(QPointF(0, 0), m_logicalSize), pixImg);
+            const QRectF subLogical = maskPath.boundingRect()
+                                          .adjusted(-2.0, -2.0, 2.0, 2.0)
+                                          .intersected(QRectF(QPointF(0, 0), m_logicalSize));
+            if (!subLogical.isEmpty()) {
+                painter.setClipPath(maskPath, Qt::IntersectClip);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                const QImage &pixImg = pixelatedImageForBlock(item.mosaicBlockLogical());
+                const qreal sx = m_logicalSize.width() > 0.0
+                    ? (qreal(pixImg.width()) / m_logicalSize.width())
+                    : 1.0;
+                const qreal sy = m_logicalSize.height() > 0.0
+                    ? (qreal(pixImg.height()) / m_logicalSize.height())
+                    : 1.0;
+                const QRectF srcRect(subLogical.left() * sx,
+                                     subLogical.top() * sy,
+                                     subLogical.width() * sx,
+                                     subLogical.height() * sy);
+                painter.drawImage(subLogical, pixImg, srcRect);
+            }
         }
         break;
     }

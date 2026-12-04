@@ -140,7 +140,10 @@ void QShotDaemon::updateTrayMenu() {
     m_trayIcon->setToolTip(QStringLiteral("QShot 轻截 — 区域截图%1").arg(capHint));
 }
 
-void QShotDaemon::TriggerCapture(int delayMs) {
+void QShotDaemon::TriggerCapture(int delayMs, const QString &activationId) {
+    if (!activationId.isEmpty()) {
+        qputenv("XDG_ACTIVATION_TOKEN", activationId.toUtf8());
+    }
     if (m_activeOverlay) {
         m_activeOverlay->raise();
         m_activeOverlay->activateWindow();

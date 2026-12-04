@@ -26,7 +26,7 @@ public:
     bool registerDBusService();
 
 public slots:
-    Q_SCRIPTABLE void TriggerCapture(int delayMs = 0);
+    Q_SCRIPTABLE void TriggerCapture(int delayMs = 0, const QString &activationId = QString());
     Q_SCRIPTABLE void TriggerFullCapture(const QString &outputPath = QString());
     Q_SCRIPTABLE void TriggerPinClipboard();
     Q_SCRIPTABLE void OpenSettings();

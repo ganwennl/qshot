@@ -1,6 +1,8 @@
 #include "AnnotationModel.h"
 #include "AppConfig.h"
+#include "CaptureOverlay.h"
 
+#include <QElapsedTimer>
 #include <QImage>
 #include <QtTest/QtTest>
 
@@ -119,6 +121,45 @@ private slots:
         // Outside the mosaic box (10, 10), original sharp black pixel remains untouched
         QCOMPARE(exported.pixelColor(10, 10).red(), 0);
         QCOMPARE(exported.pixelColor(11, 10).red(), 255);
+    }
+
+    void testOverlay4KDragFrameBudget() {
+        CapturedDesktop desktop;
+        desktop.virtualGeometry = QRect(0, 0, 3072, 1728);
+        desktop.image = QImage(3840, 2160, QImage::Format_RGB32);
+        desktop.image.fill(QColor(38, 72, 118));
+
+        AppConfig cfg;
+        cfg.showMagnifier = true;
+        cfg.smartWindowSnap = true;
+
+        auto *overlay = new CaptureOverlay(desktop, cfg, nullptr);
+        overlay->resize(3072, 1728);
+        overlay->show();
+        QVERIFY(QTest::qWaitForWindowExposed(overlay));
+        overlay->repaint(); // Warm up initial frame
+
+        QElapsedTimer timer;
+        timer.start();
+        const int steps = 50;
+        QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, QPoint(300, 220));
+        for (int i = 1; i <= steps; ++i) {
+            QPoint pt(300 + i * 12, 220 + i * 8);
+            QMouseEvent moveEv(QEvent::MouseMove,
+                               QPointF(pt),
+                               QPointF(pt),
+                               Qt::NoButton,
+                               Qt::LeftButton,
+                               Qt::NoModifier);
+            QCoreApplication::sendEvent(overlay, &moveEv);
+            overlay->repaint();
+        }
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, QPoint(300 + steps * 12, 220 + steps * 8));
+        const double avgMs = double(timer.nsecsElapsed()) / 1e6 / steps;
+        qInfo() << "4K CaptureOverlay drag frame avg:" << avgMs << "ms (" << (1000.0 / avgMs) << "FPS)";
+        // Must comfortably stay way below the 8.33ms 120Hz frame budget!
+        QVERIFY2(avgMs < 4.0, qPrintable(QStringLiteral("Drag repaint too slow: %1 ms").arg(avgMs)));
+        overlay->close();
     }
 };
 

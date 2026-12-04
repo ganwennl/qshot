@@ -5,11 +5,14 @@
 #include "ScreenCapturer.h"
 
 #include <QColor>
+#include <QFont>
 #include <QImage>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPointF>
 #include <QPushButton>
 #include <QRectF>
+#include <QRegion>
 #include <QToolButton>
 #include <QVector>
 #include <QWidget>
@@ -34,6 +37,7 @@ signals:
     void configStyleChanged(const QColor &color, int sizePreset);
 
 protected:
+    bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
@@ -66,6 +70,18 @@ private:
         DrawingAnnotation,
         DraggingAnnotation
     };
+
+    void rebuildDisplayPixmaps();
+    void requestSmartRepaint();
+    void setOverlayCursor(Qt::CursorShape shape);
+
+    QRect currentBrightLogicalRect() const;
+    QRect computeDimensionBadgeRect(const QRectF &rect, const QString &prefix = {}, QString *labelOut = nullptr) const;
+    bool shouldShowMagnifier() const;
+    QRect computeMagnifierRect() const;
+    QRect currentPreviewDirtyRect() const;
+    QRect currentSelectedItemDirtyRect() const;
+    QRect currentMosaicCursorDirtyRect() const;
 
     void setupToolbarUi();
     void setupInlineTextEditor();
@@ -105,6 +121,25 @@ private:
     AppConfig m_config;
     QPoint m_screenOrigin;
     QImage m_screenPhysicalImage;
+
+    // Pre-baked native-DPR opaque RGB32 display buffers (zero runtime scaling/blending)
+    QPixmap m_displayBrightPixmap;
+    QPixmap m_displayDimPixmap;
+    QSize m_cachedDisplayPhysSize;
+    qreal m_cachedDisplayDpr = 0.0;
+
+    // Cached fonts to avoid per-frame font database queries
+    QFont m_badgeFont;
+    QFont m_hudFont;
+    Qt::CursorShape m_currentCursorShape = Qt::ArrowCursor;
+
+    // Last painted visual rects for exact 120Hz QRegion incremental damage
+    QRect m_paintedBrightRect;
+    QRect m_paintedBadgeRect;
+    QRect m_paintedMagnifierRect;
+    QRect m_paintedPreviewRect;
+    QRect m_paintedSelectedItemRect;
+    QRect m_paintedMosaicCursorRect;
 
     AnnotationModel m_annotations;
     ToolType m_activeTool = ToolType::None;

@@ -6,9 +6,10 @@
 #include <QColorDialog>
 #include <QDateTime>
 #include <QDir>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QFont>
+#include <QFontMetricsF>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -41,6 +42,35 @@ const QVector<QColor> kPaletteColors = {
 constexpr qreal kHandleHitRadius = 8.0;
 constexpr qreal kHandleDrawSize = 7.0;
 
+QRegion perimeterRingRegion(const QRect &r, int pad) {
+    if (r.isEmpty()) {
+        return {};
+    }
+    const QRect outer = r.adjusted(-pad, -pad, pad, pad);
+    const QRect inner = r.adjusted(pad, pad, -pad, -pad);
+    if (inner.width() > 0 && inner.height() > 0) {
+        return QRegion(outer) - QRegion(inner);
+    }
+    return QRegion(outer);
+}
+
+QImage createFastDimmedRgb32(const QImage &brightRgb32) {
+    QImage dimmed = brightRgb32.copy();
+    const int w = dimmed.width();
+    const int h = dimmed.height();
+    // Pre-multiply RGB by 140/256 (~45% darkening, matching alpha 116 black mask) in pure integer scanlines
+    for (int y = 0; y < h; ++y) {
+        QRgb *line = reinterpret_cast<QRgb *>(dimmed.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const QRgb px = line[x];
+            line[x] = qRgb((qRed(px) * 140) >> 8,
+                           (qGreen(px) * 140) >> 8,
+                           (qBlue(px) * 140) >> 8);
+        }
+    }
+    return dimmed;
+}
+
 } // namespace
 
 CaptureOverlay::CaptureOverlay(const CapturedDesktop &captured,
@@ -50,13 +80,20 @@ CaptureOverlay::CaptureOverlay(const CapturedDesktop &captured,
     : QWidget(parent),
       m_captured(captured),
       m_config(config),
+      m_badgeFont(QStringLiteral("Noto Sans CJK SC")),
+      m_hudFont(QStringLiteral("Noto Sans CJK SC")),
       m_currentColor(config.defaultColor.isValid() ? config.defaultColor : QColor(0xFF, 0x3B, 0x30)),
       m_sizePreset(qBound(0, config.sizePreset, 2)) {
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_DeleteOnClose, true);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    setAttribute(Qt::WA_NoSystemBackground, true);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+
+    m_badgeFont.setPointSizeF(9.5);
+    m_badgeFont.setWeight(QFont::Medium);
+    m_hudFont.setPointSizeF(8.5);
 
     QScreen *scr = targetScreen ? targetScreen : QGuiApplication::primaryScreen();
     if (scr) {
@@ -80,18 +117,236 @@ CaptureOverlay::CaptureOverlay(const CapturedDesktop &captured,
         m_screenPhysicalImage = m_captured.image;
     }
 
+    if (m_screenPhysicalImage.format() != QImage::Format_RGB32 &&
+        m_screenPhysicalImage.format() != QImage::Format_ARGB32) {
+        m_screenPhysicalImage = m_screenPhysicalImage.convertToFormat(QImage::Format_RGB32);
+    }
+
     const QSizeF logicalSz = scr ? QSizeF(scr->geometry().size()) : QSizeF(size());
     m_annotations.setBaseImage(m_screenPhysicalImage, logicalSz);
+    rebuildDisplayPixmaps();
 
     setupToolbarUi();
     setupInlineTextEditor();
 
     m_lastMousePos = mapFromGlobal(QCursor::pos());
     updateHoveredWindow(m_lastMousePos);
-    setCursor(Qt::CrossCursor);
+    setOverlayCursor(Qt::CrossCursor);
 }
 
 CaptureOverlay::~CaptureOverlay() = default;
+
+bool CaptureOverlay::event(QEvent *e) {
+    if (e->type() == QEvent::DevicePixelRatioChange) {
+        rebuildDisplayPixmaps();
+        update();
+    }
+    return QWidget::event(e);
+}
+
+void CaptureOverlay::rebuildDisplayPixmaps() {
+    if (m_screenPhysicalImage.isNull() || width() <= 0 || height() <= 0) {
+        return;
+    }
+    const qreal targetDpr = qMax(1.0, devicePixelRatioF());
+    const QSize targetPhysSz(qMax(1, qRound(width() * targetDpr)),
+                             qMax(1, qRound(height() * targetDpr)));
+
+    if (m_cachedDisplayPhysSize == targetPhysSz &&
+        qFuzzyCompare(m_cachedDisplayDpr, targetDpr) &&
+        !m_displayBrightPixmap.isNull() &&
+        !m_displayDimPixmap.isNull()) {
+        return;
+    }
+
+    QImage brightRgb;
+    if (m_screenPhysicalImage.size() == targetPhysSz) {
+        brightRgb = (m_screenPhysicalImage.format() == QImage::Format_RGB32)
+            ? m_screenPhysicalImage
+            : m_screenPhysicalImage.convertToFormat(QImage::Format_RGB32);
+    } else {
+        brightRgb = m_screenPhysicalImage
+                        .scaled(targetPhysSz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                        .convertToFormat(QImage::Format_RGB32);
+    }
+    brightRgb.setDevicePixelRatio(targetDpr);
+
+    QImage dimRgb = createFastDimmedRgb32(brightRgb);
+    dimRgb.setDevicePixelRatio(targetDpr);
+
+    m_displayBrightPixmap = QPixmap::fromImage(brightRgb);
+    m_displayDimPixmap = QPixmap::fromImage(dimRgb);
+    m_cachedDisplayPhysSize = targetPhysSz;
+    m_cachedDisplayDpr = targetDpr;
+}
+
+void CaptureOverlay::setOverlayCursor(Qt::CursorShape shape) {
+    if (m_currentCursorShape != shape) {
+        m_currentCursorShape = shape;
+        setCursor(shape);
+    }
+}
+
+QRect CaptureOverlay::currentBrightLogicalRect() const {
+    if (m_hasSelection) {
+        return m_selection.normalized().toAlignedRect().intersected(rect());
+    }
+    if (!m_hoveredWindowRect.isEmpty()) {
+        return m_hoveredWindowRect.toAlignedRect().intersected(rect());
+    }
+    return {};
+}
+
+QRect CaptureOverlay::computeDimensionBadgeRect(const QRectF &targetRect,
+                                                const QString &prefix,
+                                                QString *labelOut) const {
+    if (targetRect.isEmpty()) {
+        if (labelOut) labelOut->clear();
+        return {};
+    }
+    const int physW = qMax(1, qRound(targetRect.width() * scaleX()));
+    const int physH = qMax(1, qRound(targetRect.height() * scaleY()));
+    QString label = QStringLiteral("%1 × %2 px").arg(physW).arg(physH);
+    if (!prefix.trimmed().isEmpty()) {
+        QString cleanTitle = prefix.trimmed();
+        if (cleanTitle.size() > 28) {
+            cleanTitle = cleanTitle.left(27) + QStringLiteral("…");
+        }
+        label = QStringLiteral("%1  |  %2").arg(cleanTitle, label);
+    }
+    if (labelOut) {
+        *labelOut = label;
+    }
+
+    const QFontMetricsF fm(m_badgeFont);
+    const qreal bw = fm.horizontalAdvance(label) + 16.0;
+    const qreal bh = fm.height() + 8.0;
+
+    qreal bx = targetRect.left();
+    qreal by = targetRect.top() - bh - 6.0;
+    if (by < 6.0) {
+        by = targetRect.top() + 6.0;
+        bx = targetRect.left() + 6.0;
+    }
+    bx = qBound(6.0, bx, qMax(6.0, width() - bw - 6.0));
+    return QRectF(bx, by, bw, bh).toAlignedRect().adjusted(-2, -2, 2, 2);
+}
+
+bool CaptureOverlay::shouldShowMagnifier() const {
+    if (!m_config.showMagnifier) {
+        return false;
+    }
+    if (!m_hasSelection) {
+        return true;
+    }
+    return (m_mode == InteractionMode::CreatingSelection ||
+            m_mode == InteractionMode::ResizingSelection);
+}
+
+QRect CaptureOverlay::computeMagnifierRect() const {
+    if (!shouldShowMagnifier()) {
+        return {};
+    }
+    const qreal cardW = 148.0;
+    const qreal cardH = 170.0;
+    const qreal offset = 22.0;
+
+    qreal x = m_lastMousePos.x() + offset;
+    qreal y = m_lastMousePos.y() + offset;
+    if (x + cardW > width() - 8.0) {
+        x = m_lastMousePos.x() - cardW - offset;
+    }
+    if (y + cardH > height() - 8.0) {
+        y = m_lastMousePos.y() - cardH - offset;
+    }
+    x = qBound(8.0, x, qMax(8.0, width() - cardW - 8.0));
+    y = qBound(8.0, y, qMax(8.0, height() - cardH - 8.0));
+    return QRectF(x, y, cardW, cardH).toAlignedRect().adjusted(-3, -3, 3, 3);
+}
+
+QRect CaptureOverlay::currentPreviewDirtyRect() const {
+    if (!m_hasPreview) {
+        return {};
+    }
+    return m_previewItem.boundingBox().toAlignedRect().adjusted(-8, -8, 8, 8).intersected(rect());
+}
+
+QRect CaptureOverlay::currentSelectedItemDirtyRect() const {
+    if (m_selectedItemId == -1) {
+        return {};
+    }
+    if (const AnnotationItem *it = m_annotations.findItem(m_selectedItemId)) {
+        return it->boundingBox().toAlignedRect().adjusted(-8, -8, 8, 8).intersected(rect());
+    }
+    return {};
+}
+
+QRect CaptureOverlay::currentMosaicCursorDirtyRect() const {
+    if (m_hasSelection && m_activeTool == ToolType::Mosaic &&
+        m_selection.normalized().contains(m_lastMousePos) &&
+        !(QApplication::keyboardModifiers() & Qt::ShiftModifier)) {
+        const qreal r = AnnotationItem{0, ToolType::Mosaic, m_currentColor, m_sizePreset}.mosaicBrushWidth() * 0.5;
+        return QRectF(m_lastMousePos.x() - r - 4.0,
+                      m_lastMousePos.y() - r - 4.0,
+                      r * 2.0 + 8.0,
+                      r * 2.0 + 8.0).toAlignedRect();
+    }
+    return {};
+}
+
+void CaptureOverlay::requestSmartRepaint() {
+    QRegion dirty;
+
+    const QRect newBright = currentBrightLogicalRect();
+    if (m_paintedBrightRect != newBright) {
+        if (m_mode == InteractionMode::MovingSelection && !m_annotations.isEmpty()) {
+            dirty += m_paintedBrightRect.united(newBright).adjusted(-12, -12, 12, 12);
+        } else {
+            dirty += (QRegion(m_paintedBrightRect) ^ QRegion(newBright));
+            dirty += perimeterRingRegion(m_paintedBrightRect, 12);
+            dirty += perimeterRingRegion(newBright, 12);
+        }
+    }
+
+    const QRect newBadge = m_hasSelection
+        ? computeDimensionBadgeRect(m_selection.normalized())
+        : (!m_hoveredWindowRect.isEmpty()
+               ? computeDimensionBadgeRect(m_hoveredWindowRect, m_hoveredWindowTitle)
+               : QRect());
+    if (m_paintedBadgeRect != newBadge) {
+        if (!m_paintedBadgeRect.isEmpty()) dirty += m_paintedBadgeRect;
+        if (!newBadge.isEmpty()) dirty += newBadge;
+    }
+
+    const QRect newMag = computeMagnifierRect();
+    if (!m_paintedMagnifierRect.isEmpty() || !newMag.isEmpty()) {
+        if (!m_paintedMagnifierRect.isEmpty()) dirty += m_paintedMagnifierRect;
+        if (!newMag.isEmpty()) dirty += newMag;
+    }
+
+    const QRect newPrev = currentPreviewDirtyRect();
+    if (!m_paintedPreviewRect.isEmpty() || !newPrev.isEmpty()) {
+        if (!m_paintedPreviewRect.isEmpty()) dirty += m_paintedPreviewRect;
+        if (!newPrev.isEmpty()) dirty += newPrev;
+    }
+
+    const QRect newSelItem = currentSelectedItemDirtyRect();
+    if (m_paintedSelectedItemRect != newSelItem) {
+        if (!m_paintedSelectedItemRect.isEmpty()) dirty += m_paintedSelectedItemRect;
+        if (!newSelItem.isEmpty()) dirty += newSelItem;
+    }
+
+    const QRect newMosaicCur = currentMosaicCursorDirtyRect();
+    if (m_paintedMosaicCursorRect != newMosaicCur) {
+        if (!m_paintedMosaicCursorRect.isEmpty()) dirty += m_paintedMosaicCursorRect;
+        if (!newMosaicCur.isEmpty()) dirty += newMosaicCur;
+    }
+
+    dirty &= QRegion(rect());
+    if (!dirty.isEmpty()) {
+        update(dirty);
+    }
+}
 
 void CaptureOverlay::copyImageToSystemClipboard(const QImage &image) {
     if (image.isNull()) {
@@ -104,7 +359,6 @@ void CaptureOverlay::copyImageToSystemClipboard(const QImage &image) {
         cb->setImage(clean, QClipboard::Clipboard);
     }
 
-    // Also pipe PNG into wl-copy on Wayland so clipboard persists across all Wayland/XWayland clients.
     const QString wlCopyBin = QStandardPaths::findExecutable(QStringLiteral("wl-copy"));
     if (!wlCopyBin.isEmpty() && !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
         QByteArray pngBytes;
@@ -149,6 +403,7 @@ QColor CaptureOverlay::samplePhysicalPixel(const QPointF &logicalPos, QPoint *ph
 void CaptureOverlay::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
     m_annotations.setBaseImage(m_screenPhysicalImage, QSizeF(size()));
+    rebuildDisplayPixmaps();
     if (m_hasSelection) {
         updateToolbarPosition();
     }
@@ -182,7 +437,6 @@ bool CaptureOverlay::eventFilter(QObject *watched, QEvent *event) {
             cancelActiveTextEditor();
             return true;
         }
-        // Ctrl+Enter commits text immediately; Shift+Enter or plain Enter adds newline
         if ((ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) &&
             (ke->modifiers() & Qt::ControlModifier)) {
             commitActiveTextEditor();
@@ -454,7 +708,7 @@ void CaptureOverlay::setupToolbarUi() {
 
     auto *okBtn = new QToolButton(m_toolbar);
     okBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    okBtn->setIcon(createActionIcon(QStringLiteral("ok"), QColor(0x34, 0xD3, 0x99)));
+    okBtn->setIcon(createActionIcon(QStringLiteral("ok"), QColor(0x34, 0xD3, 153)));
     okBtn->setIconSize(QSize(20, 20));
     okBtn->setText(QStringLiteral("完成"));
     okBtn->setFixedHeight(30);
@@ -530,7 +784,7 @@ void CaptureOverlay::setupToolbarUi() {
                     m_annotations.saveSnapshotForMutation();
                     it->filled = checked;
                     updateToolbarState();
-                    update();
+                    update(currentSelectedItemDirtyRect());
                 }
             }
         }
@@ -651,13 +905,11 @@ void CaptureOverlay::updateToolbarPosition() {
     int ty = qRound(sel.bottom()) + margin;
     bool styleBelow = true;
     if (ty + th + sh > height() - margin) {
-        // Flip above selection if room exists
         const int aboveY = qRound(sel.top()) - margin - th - sh;
         if (aboveY >= margin) {
             ty = qRound(sel.top()) - margin - th;
             styleBelow = false;
         } else {
-            // Place inside bottom-right of large selection (e.g. full screen)
             ty = qRound(sel.bottom()) - margin - th - sh;
             styleBelow = true;
         }
@@ -687,7 +939,7 @@ void CaptureOverlay::selectTool(ToolType tool) {
     updateToolbarState();
     updateCursorForPosition(m_lastMousePos);
     setFocus();
-    update();
+    requestSmartRepaint();
 }
 
 void CaptureOverlay::selectColor(const QColor &color) {
@@ -712,7 +964,7 @@ void CaptureOverlay::selectColor(const QColor &color) {
     }
     updateToolbarState();
     setFocus();
-    update();
+    update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
 }
 
 void CaptureOverlay::selectSizePreset(int preset) {
@@ -736,7 +988,7 @@ void CaptureOverlay::selectSizePreset(int preset) {
     }
     updateToolbarState();
     setFocus();
-    update();
+    update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
 }
 
 void CaptureOverlay::updateHoveredWindow(const QPointF &localPos) {
@@ -784,7 +1036,6 @@ CaptureOverlay::ResizeHandle CaptureOverlay::hitTestSelectionHandles(const QPoin
     if (nearPt(lm)) return ResizeHandle::Left;
     if (nearPt(rm)) return ResizeHandle::Right;
 
-    // Also allow grabbing along the 4 edges within 5px
     if (pos.x() >= r.left() && pos.x() <= r.right()) {
         if (qAbs(pos.y() - r.top()) <= 5.0) return ResizeHandle::Top;
         if (qAbs(pos.y() - r.bottom()) <= 5.0) return ResizeHandle::Bottom;
@@ -802,40 +1053,40 @@ CaptureOverlay::ResizeHandle CaptureOverlay::hitTestSelectionHandles(const QPoin
 
 void CaptureOverlay::updateCursorForPosition(const QPointF &pos) {
     if (!m_hasSelection) {
-        setCursor(Qt::CrossCursor);
+        setOverlayCursor(Qt::CrossCursor);
         return;
     }
     const ResizeHandle h = hitTestSelectionHandles(pos);
     switch (h) {
     case ResizeHandle::TopLeft:
     case ResizeHandle::BottomRight:
-        setCursor(Qt::SizeFDiagCursor);
+        setOverlayCursor(Qt::SizeFDiagCursor);
         return;
     case ResizeHandle::TopRight:
     case ResizeHandle::BottomLeft:
-        setCursor(Qt::SizeBDiagCursor);
+        setOverlayCursor(Qt::SizeBDiagCursor);
         return;
     case ResizeHandle::Top:
     case ResizeHandle::Bottom:
-        setCursor(Qt::SizeVerCursor);
+        setOverlayCursor(Qt::SizeVerCursor);
         return;
     case ResizeHandle::Left:
     case ResizeHandle::Right:
-        setCursor(Qt::SizeHorCursor);
+        setOverlayCursor(Qt::SizeHorCursor);
         return;
     case ResizeHandle::InsideMove:
         if (m_annotations.hitTest(pos) != -1) {
-            setCursor(Qt::OpenHandCursor);
+            setOverlayCursor(Qt::OpenHandCursor);
         } else if (m_activeTool == ToolType::Text) {
-            setCursor(Qt::IBeamCursor);
+            setOverlayCursor(Qt::IBeamCursor);
         } else if (m_activeTool != ToolType::None) {
-            setCursor(Qt::CrossCursor);
+            setOverlayCursor(Qt::CrossCursor);
         } else {
-            setCursor(Qt::SizeAllCursor);
+            setOverlayCursor(Qt::SizeAllCursor);
         }
         return;
     case ResizeHandle::None:
-        setCursor(Qt::ArrowCursor);
+        setOverlayCursor(Qt::ArrowCursor);
         return;
     }
 }
@@ -879,7 +1130,7 @@ void CaptureOverlay::startTextEditing(const QPointF &logicalPos, int existingIte
     m_textEditor->setFocus();
     emit m_textEditor->textChanged();
     updateToolbarState();
-    update();
+    update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
 }
 
 void CaptureOverlay::commitActiveTextEditor() {
@@ -897,7 +1148,7 @@ void CaptureOverlay::commitActiveTextEditor() {
             m_annotations.removeItem(editId);
         }
         updateToolbarState();
-        update();
+        update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
         return;
     }
 
@@ -920,7 +1171,7 @@ void CaptureOverlay::commitActiveTextEditor() {
         m_annotations.addItem(std::move(item));
     }
     updateToolbarState();
-    update();
+    update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
 }
 
 void CaptureOverlay::cancelActiveTextEditor() {
@@ -930,78 +1181,91 @@ void CaptureOverlay::cancelActiveTextEditor() {
     m_editingTextItemId = -1;
     m_textEditor->hide();
     setFocus();
-    update();
+    update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
 }
 
 void CaptureOverlay::paintEvent(QPaintEvent *event) {
-    Q_UNUSED(event);
+    rebuildDisplayPixmaps();
+
     QPainter painter(this);
+    painter.setClipRegion(event->region());
+
+    // 1. Zero-blend RGB32 1:1 scanline memcpy for dimmed desktop + bright active rect
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.drawPixmap(0, 0, m_displayDimPixmap);
+
+    const QRect brightRect = currentBrightLogicalRect();
+    if (!brightRect.isEmpty()) {
+        const qreal dpr = m_displayBrightPixmap.devicePixelRatio();
+        painter.drawPixmap(brightRect.topLeft(),
+                           m_displayBrightPixmap,
+                           QRectF(brightRect.x() * dpr,
+                                  brightRect.y() * dpr,
+                                  brightRect.width() * dpr,
+                                  brightRect.height() * dpr));
+    }
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    // 1. Frozen desktop background
-    painter.drawImage(QRectF(0, 0, width(), height()), m_screenPhysicalImage);
-
-    // 2. Dim overlay outside active selection (or hovered window)
-    const QColor dimMask(0, 0, 0, 118);
     if (!m_hasSelection) {
         if (!m_hoveredWindowRect.isEmpty()) {
-            QPainterPath outside;
-            outside.addRect(QRectF(rect()));
-            outside.addRect(m_hoveredWindowRect);
-            painter.fillPath(outside, dimMask);
-
             QPen winPen(QColor(0x00, 0xA8, 0xFF), 2.4);
             painter.setPen(winPen);
             painter.setBrush(Qt::NoBrush);
             painter.drawRect(m_hoveredWindowRect);
             drawDimensionBadge(painter, m_hoveredWindowRect, m_hoveredWindowTitle);
-        } else {
-            painter.fillRect(rect(), QColor(0, 0, 0, 88));
         }
-
-        if (m_config.showMagnifier) {
+        if (shouldShowMagnifier()) {
             drawMagnifierHud(painter);
         }
-        return;
+    } else {
+        const QRectF sel = m_selection.normalized();
+
+        // 2. Vector & mosaic annotations strictly inside selection & event clip
+        if (!m_annotations.isEmpty() || m_hasPreview) {
+            m_annotations.renderAll(painter,
+                                    sel,
+                                    m_hasPreview ? &m_previewItem : nullptr,
+                                    m_selectedItemId,
+                                    m_editingTextItemId);
+        }
+
+        // 3. Selection frame + 8 handles + physical dimension badge
+        QPen borderPen(QColor(0x0E, 0xA5, 0xE9), 1.6);
+        painter.setPen(borderPen);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(sel);
+
+        drawSelectionHandles(painter, sel);
+        drawDimensionBadge(painter, sel);
+
+        // 4. Mosaic brush ring
+        const QRect mosaicCur = currentMosaicCursorDirtyRect();
+        if (!mosaicCur.isEmpty()) {
+            const qreal r = AnnotationItem{0, ToolType::Mosaic, m_currentColor, m_sizePreset}.mosaicBrushWidth() * 0.5;
+            painter.setPen(QPen(QColor(255, 255, 255, 210), 1.3));
+            painter.setBrush(QColor(0, 0, 0, 40));
+            painter.drawEllipse(m_lastMousePos, r, r);
+        }
+
+        if (shouldShowMagnifier()) {
+            drawMagnifierHud(painter);
+        }
     }
 
-    const QRectF sel = m_selection.normalized();
-    QPainterPath outside;
-    outside.addRect(QRectF(rect()));
-    outside.addRect(sel);
-    painter.fillPath(outside, dimMask);
-
-    // 3. Annotations clipped strictly inside selection
-    m_annotations.renderAll(painter,
-                            sel,
-                            m_hasPreview ? &m_previewItem : nullptr,
-                            m_selectedItemId,
-                            m_editingTextItemId);
-
-    // 4. Crisp QQ-style selection border + 8 resize handles + physical dimension badge
-    QPen borderPen(QColor(0x0E, 0xA5, 0xE9), 1.6);
-    painter.setPen(borderPen);
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRect(sel);
-
-    drawSelectionHandles(painter, sel);
-    drawDimensionBadge(painter, sel);
-
-    // 5. Mosaic brush cursor ring when Mosaic tool is active
-    if (m_activeTool == ToolType::Mosaic && sel.contains(m_lastMousePos) &&
-        !(QApplication::keyboardModifiers() & Qt::ShiftModifier)) {
-        const qreal r = AnnotationItem{0, ToolType::Mosaic, m_currentColor, m_sizePreset}.mosaicBrushWidth() * 0.5;
-        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.3));
-        painter.setBrush(QColor(0, 0, 0, 40));
-        painter.drawEllipse(m_lastMousePos, r, r);
-    }
-
-    // 6. Magnifier HUD while dragging/resizing selection (or before tool active when outside toolbar)
-    if (m_config.showMagnifier &&
-        (m_mode == InteractionMode::CreatingSelection || m_mode == InteractionMode::ResizingSelection)) {
-        drawMagnifierHud(painter);
-    }
+    // Record exact painted geometry for next incremental QRegion update
+    m_paintedBrightRect = brightRect;
+    m_paintedBadgeRect = m_hasSelection
+        ? computeDimensionBadgeRect(m_selection.normalized())
+        : (!m_hoveredWindowRect.isEmpty()
+               ? computeDimensionBadgeRect(m_hoveredWindowRect, m_hoveredWindowTitle)
+               : QRect());
+    m_paintedMagnifierRect = computeMagnifierRect();
+    m_paintedPreviewRect = currentPreviewDirtyRect();
+    m_paintedSelectedItemRect = currentSelectedItemDirtyRect();
+    m_paintedMosaicCursorRect = currentMosaicCursorDirtyRect();
 }
 
 void CaptureOverlay::drawSelectionHandles(QPainter &painter, const QRectF &rect) const {
@@ -1027,37 +1291,17 @@ void CaptureOverlay::drawSelectionHandles(QPainter &painter, const QRectF &rect)
 }
 
 void CaptureOverlay::drawDimensionBadge(QPainter &painter, const QRectF &rect, const QString &prefix) const {
+    QString label;
+    const QRect aligned = computeDimensionBadgeRect(rect, prefix, &label);
+    if (aligned.isEmpty()) {
+        return;
+    }
+    const QRectF pill = QRectF(aligned.adjusted(2, 2, -2, -2));
+
     painter.save();
-    const int physW = qMax(1, qRound(rect.width() * scaleX()));
-    const int physH = qMax(1, qRound(rect.height() * scaleY()));
-    QString label = QStringLiteral("%1 × %2 px").arg(physW).arg(physH);
-    if (!prefix.trimmed().isEmpty()) {
-        QString cleanTitle = prefix.trimmed();
-        if (cleanTitle.size() > 28) {
-            cleanTitle = cleanTitle.left(27) + QStringLiteral("…");
-        }
-        label = QStringLiteral("%1  |  %2").arg(cleanTitle, label);
-    }
-
-    QFont f(QStringLiteral("Noto Sans CJK SC"));
-    f.setPointSizeF(9.5);
-    f.setWeight(QFont::Medium);
-    painter.setFont(f);
-    const QFontMetricsF fm(f);
-    const qreal bw = fm.horizontalAdvance(label) + 16.0;
-    const qreal bh = fm.height() + 8.0;
-
-    qreal bx = rect.left();
-    qreal by = rect.top() - bh - 6.0;
-    if (by < 6.0) {
-        by = rect.top() + 6.0;
-        bx = rect.left() + 6.0;
-    }
-    bx = qBound(6.0, bx, qMax(6.0, width() - bw - 6.0));
-
-    const QRectF pill(bx, by, bw, bh);
+    painter.setFont(m_badgeFont);
     painter.setPen(QPen(QColor(255, 255, 255, 40), 1.0));
-    painter.setBrush(QColor(20, 24, 31, 220));
+    painter.setBrush(QColor(20, 24, 31, 224));
     painter.drawRoundedRect(pill, 5.0, 5.0);
 
     painter.setPen(QColor(242, 245, 250));
@@ -1069,75 +1313,69 @@ void CaptureOverlay::drawMagnifierHud(QPainter &painter) const {
     if (m_screenPhysicalImage.isNull()) {
         return;
     }
+    const QRect outer = computeMagnifierRect();
+    if (outer.isEmpty()) {
+        return;
+    }
     painter.save();
 
+    const qreal x = outer.left() + 3.0;
+    const qreal y = outer.top() + 3.0;
     const qreal cardW = 148.0;
     const qreal lensH = 104.0;
     const qreal infoH = 66.0;
     const qreal cardH = lensH + infoH;
-    const qreal offset = 22.0;
-
-    qreal x = m_lastMousePos.x() + offset;
-    qreal y = m_lastMousePos.y() + offset;
-    if (x + cardW > width() - 8.0) {
-        x = m_lastMousePos.x() - cardW - offset;
-    }
-    if (y + cardH > height() - 8.0) {
-        y = m_lastMousePos.y() - cardH - offset;
-    }
-    x = qBound(8.0, x, qMax(8.0, width() - cardW - 8.0));
-    y = qBound(8.0, y, qMax(8.0, height() - cardH - 8.0));
-
     const QRectF cardRect(x, y, cardW, cardH);
-    QPainterPath clipPath;
-    clipPath.addRoundedRect(cardRect, 8.0, 8.0);
 
     painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(18, 21, 28, 238));
-    painter.drawPath(clipPath);
+    painter.setBrush(QColor(18, 21, 28, 242));
+    painter.drawRoundedRect(cardRect, 7.0, 7.0);
 
-    // Sample 15x11 physical pixel neighborhood around cursor
+    // Single-call 15x11 nearest-neighbor QImage blit instead of 165 clipped fillRects!
     QPoint centerPhys;
     const QColor centerColor = samplePhysicalPixel(m_lastMousePos, &centerPhys);
-    const int cols = 15;
-    const int rows = 11;
-    const qreal cellW = cardW / cols;
-    const qreal cellH = lensH / rows;
-
-    painter.save();
-    painter.setClipPath(clipPath);
+    constexpr int cols = 15;
+    constexpr int rows = 11;
+    QImage lensPatch(cols, rows, QImage::Format_RGB32);
+    const int imgW = m_screenPhysicalImage.width();
+    const int imgH = m_screenPhysicalImage.height();
     for (int r = 0; r < rows; ++r) {
+        const int sy = qBound(0, centerPhys.y() + (r - rows / 2), imgH - 1);
+        const QRgb *srcLine = reinterpret_cast<const QRgb *>(m_screenPhysicalImage.constScanLine(sy));
+        QRgb *dstLine = reinterpret_cast<QRgb *>(lensPatch.scanLine(r));
         for (int c = 0; c < cols; ++c) {
-            const int sx = qBound(0, centerPhys.x() + (c - cols / 2), m_screenPhysicalImage.width() - 1);
-            const int sy = qBound(0, centerPhys.y() + (r - rows / 2), m_screenPhysicalImage.height() - 1);
-            painter.fillRect(QRectF(x + c * cellW, y + r * cellH, cellW + 0.4, cellH + 0.4),
-                             m_screenPhysicalImage.pixelColor(sx, sy));
+            const int sx = qBound(0, centerPhys.x() + (c - cols / 2), imgW - 1);
+            dstLine[c] = srcLine[sx] | 0xFF000000u;
         }
     }
+
+    const QRectF lensRect(x + 2.0, y + 2.0, cardW - 4.0, lensH - 2.0);
+    const qreal cellW = lensRect.width() / cols;
+    const qreal cellH = lensRect.height() / rows;
+
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    painter.drawImage(lensRect, lensPatch);
+
     // Crosshair highlight
-    const QRectF midCol(x + (cols / 2) * cellW, y, cellW, lensH);
-    const QRectF midRow(x, y + (rows / 2) * cellH, cardW, cellH);
+    const QRectF midCol(lensRect.left() + (cols / 2) * cellW, lensRect.top(), cellW, lensRect.height());
+    const QRectF midRow(lensRect.left(), lensRect.top() + (rows / 2) * cellH, lensRect.width(), cellH);
     painter.fillRect(midCol, QColor(14, 165, 233, 75));
     painter.fillRect(midRow, QColor(14, 165, 233, 75));
-    painter.setPen(QPen(QColor(56, 189, 248), 1.4));
+    painter.setPen(QPen(QColor(56, 189, 248), 1.3));
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(QRectF(midCol.left(), midRow.top(), cellW, cellH));
-    painter.restore();
 
     painter.setPen(QPen(QColor(255, 255, 255, 55), 1.0));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRoundedRect(cardRect, 8.0, 8.0);
+    painter.drawRoundedRect(cardRect, 7.0, 7.0);
     painter.drawLine(QPointF(x, y + lensH), QPointF(x + cardW, y + lensH));
 
-    // Info footer: Color swatch + HEX + RGB + shortcut hint
+    // Info footer
     const QRectF swatchRect(x + 9.0, y + lensH + 9.0, 14.0, 14.0);
     painter.setPen(QPen(QColor(255, 255, 255, 160), 1.0));
     painter.setBrush(centerColor);
     painter.drawRoundedRect(swatchRect, 3.0, 3.0);
 
-    QFont f(QStringLiteral("Noto Sans CJK SC"));
-    f.setPointSizeF(8.5);
-    painter.setFont(f);
+    painter.setFont(m_hudFont);
     painter.setPen(QColor(240, 244, 248));
 
     const QString hexStr = centerColor.name(QColor::HexRgb).toUpper();
@@ -1180,7 +1418,6 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
 
     if (m_textEditor && m_textEditor->isVisible()) {
         commitActiveTextEditor();
-        // Return after committing open text editor so single click finishes typing cleanly
         return;
     }
 
@@ -1188,11 +1425,10 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
         m_mode = InteractionMode::CreatingSelection;
         m_dragOrigin = m_lastMousePos;
         m_selection = QRectF(m_dragOrigin, m_dragOrigin);
-        update();
+        requestSmartRepaint();
         return;
     }
 
-    // Check outer 8 resize handles first
     const ResizeHandle handle = hitTestSelectionHandles(m_lastMousePos);
     if (handle != ResizeHandle::None && handle != ResizeHandle::InsideMove) {
         m_mode = InteractionMode::ResizingSelection;
@@ -1201,12 +1437,11 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
         m_dragStartSelection = m_selection.normalized();
         m_selectedItemId = -1;
         updateToolbarPosition();
-        update();
+        requestSmartRepaint();
         return;
     }
 
     if (handle == ResizeHandle::InsideMove) {
-        // Hit-test existing annotations so user can always reposition arrows/text/shapes
         const int hitId = m_annotations.hitTest(m_lastMousePos);
         if (hitId != -1) {
             m_selectedItemId = hitId;
@@ -1218,9 +1453,9 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
             m_mode = InteractionMode::DraggingAnnotation;
             m_dragOrigin = m_lastMousePos;
             m_draggedItemSavedSnapshot = false;
-            setCursor(Qt::ClosedHandCursor);
+            setOverlayCursor(Qt::ClosedHandCursor);
             updateToolbarState();
-            update();
+            requestSmartRepaint();
             return;
         }
 
@@ -1250,31 +1485,29 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
                 m_previewItem.counterValue = m_annotations.nextCounterValue();
             }
             m_hasPreview = true;
-            update();
+            requestSmartRepaint();
             return;
         }
 
-        // Move selection box when no drawing tool is active
         m_mode = InteractionMode::MovingSelection;
         m_dragOrigin = m_lastMousePos;
         m_dragStartSelection = m_selection.normalized();
         updateToolbarPosition();
-        update();
+        requestSmartRepaint();
         return;
     }
 
-    // Clicked outside selection while no tool active -> start a fresh selection drag if empty
     if (m_annotations.isEmpty() && m_activeTool == ToolType::None) {
         m_hasSelection = false;
         m_mode = InteractionMode::CreatingSelection;
         m_dragOrigin = m_lastMousePos;
         m_selection = QRectF(m_dragOrigin, m_dragOrigin);
         updateToolbarPosition();
-        update();
+        requestSmartRepaint();
     } else if (m_selectedItemId != -1) {
         m_selectedItemId = -1;
         updateToolbarState();
-        update();
+        requestSmartRepaint();
     }
 }
 
@@ -1285,16 +1518,24 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event) {
 
     switch (m_mode) {
     case InteractionMode::IdleHover:
-        updateHoveredWindow(clampedPos);
-        update();
+        if (!m_hasSelection) {
+            updateHoveredWindow(clampedPos);
+            setOverlayCursor(Qt::CrossCursor);
+            requestSmartRepaint();
+            return;
+        }
+        updateCursorForPosition(clampedPos);
+        if (m_activeTool == ToolType::Mosaic) {
+            requestSmartRepaint();
+        }
         return;
 
     case InteractionMode::CreatingSelection: {
-        if (QLineF(m_dragOrigin, clampedPos).length() >= 4.0) {
+        if (QLineF(m_dragOrigin, clampedPos).length() >= 3.0) {
             m_hasSelection = true;
             m_selection = QRectF(m_dragOrigin, clampedPos).normalized().intersected(QRectF(rect()));
         }
-        update();
+        requestSmartRepaint();
         return;
     }
 
@@ -1308,14 +1549,13 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event) {
         const QPointF appliedDelta = moved.topLeft() - m_selection.topLeft();
         m_selection = moved;
         if (!m_annotations.isEmpty() && appliedDelta.manhattanLength() > 0.0) {
-            // Keep existing annotations anchored with the moved region
             for (const AnnotationItem &it : m_annotations.items()) {
                 AnnotationItem copy = it;
                 copy.translate(appliedDelta);
                 m_annotations.updateItem(it.id, copy);
             }
         }
-        update();
+        requestSmartRepaint();
         return;
     }
 
@@ -1336,7 +1576,7 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event) {
         if (r.width() >= 4.0 && r.height() >= 4.0) {
             m_selection = r;
         }
-        update();
+        requestSmartRepaint();
         return;
     }
 
@@ -1355,8 +1595,7 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event) {
                     }
                 }
                 m_dragOrigin = clampedPos;
-                updateToolbarState();
-                update();
+                requestSmartRepaint();
             }
         }
         return;
@@ -1384,14 +1623,9 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event) {
                 m_previewItem.points.append(target);
             }
         }
-        update();
+        requestSmartRepaint();
         return;
     }
-    }
-
-    updateCursorForPosition(clampedPos);
-    if (m_activeTool == ToolType::Mosaic) {
-        update();
     }
 }
 
@@ -1404,7 +1638,6 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event) {
     switch (m_mode) {
     case InteractionMode::CreatingSelection: {
         if (!m_hasSelection || m_selection.width() < 4.0 || m_selection.height() < 4.0) {
-            // Single click snaps to hovered window (or full screen if none)
             if (!m_hoveredWindowRect.isEmpty()) {
                 m_selection = m_hoveredWindowRect;
             } else {
@@ -1416,7 +1649,7 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event) {
         updateToolbarState();
         updateToolbarPosition();
         updateCursorForPosition(m_lastMousePos);
-        update();
+        requestSmartRepaint();
         return;
     }
 
@@ -1427,18 +1660,20 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event) {
         updateToolbarState();
         updateToolbarPosition();
         updateCursorForPosition(m_lastMousePos);
-        update();
+        requestSmartRepaint();
         return;
 
     case InteractionMode::DraggingAnnotation:
         m_mode = InteractionMode::IdleHover;
+        updateToolbarState();
         updateCursorForPosition(m_lastMousePos);
-        update();
+        requestSmartRepaint();
         return;
 
     case InteractionMode::DrawingAnnotation: {
         m_mode = InteractionMode::IdleHover;
         if (m_hasPreview) {
+            const QRect commitDirty = currentPreviewDirtyRect();
             m_hasPreview = false;
             bool keep = true;
             if (m_previewItem.type == ToolType::Rectangle ||
@@ -1452,7 +1687,7 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event) {
                 m_annotations.addItem(m_previewItem);
             }
             updateToolbarState();
-            update();
+            update(commitDirty.united(m_paintedPreviewRect));
         }
         return;
     }
@@ -1545,14 +1780,14 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event) {
     }
 
     if ((k == Qt::Key_Delete || k == Qt::Key_Backspace) && m_selectedItemId != -1) {
+        const QRect delDirty = currentSelectedItemDirtyRect();
         m_annotations.removeItem(m_selectedItemId);
         m_selectedItemId = -1;
         updateToolbarState();
-        update();
+        update(delDirty);
         return;
     }
 
-    // Copy pixel color under cursor (C -> #RRGGBB, Shift+C -> rgb(r, g, b))
     if (k == Qt::Key_C && !(mods & Qt::ControlModifier) && !(mods & Qt::AltModifier)) {
         const QColor col = samplePhysicalPixel(m_lastMousePos);
         const QString text = (mods & Qt::ShiftModifier)
@@ -1564,7 +1799,6 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event) {
         return;
     }
 
-    // Quick tool hotkeys (1..9 or letter mnemonics)
     if (mods == Qt::NoModifier) {
         switch (k) {
         case Qt::Key_1: case Qt::Key_R: selectTool(ToolType::Rectangle); return;
@@ -1580,7 +1814,6 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event) {
         }
     }
 
-    // Arrow-key 1px / 10px fine adjustment of selection or selected annotation
     if (m_hasSelection && (k == Qt::Key_Left || k == Qt::Key_Right || k == Qt::Key_Up || k == Qt::Key_Down)) {
         const qreal step = (mods & Qt::ShiftModifier) ? 10.0 : 1.0;
         QPointF d(0, 0);
@@ -1594,14 +1827,14 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event) {
                 m_annotations.saveSnapshotForMutation();
                 it->translate(d);
                 updateToolbarState();
-                update();
+                requestSmartRepaint();
             }
         } else {
             QRectF moved = m_selection.translated(d).intersected(QRectF(rect()));
             if (!moved.isEmpty()) {
                 m_selection = moved;
                 updateToolbarPosition();
-                update();
+                requestSmartRepaint();
             }
         }
         return;
@@ -1615,7 +1848,7 @@ void CaptureOverlay::performUndo() {
     if (m_annotations.undo()) {
         m_selectedItemId = -1;
         updateToolbarState();
-        update();
+        update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
     }
 }
 
@@ -1624,7 +1857,7 @@ void CaptureOverlay::performRedo() {
     if (m_annotations.redo()) {
         m_selectedItemId = -1;
         updateToolbarState();
-        update();
+        update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
     }
 }
 
@@ -1689,7 +1922,6 @@ void CaptureOverlay::performFinishAndCopy() {
     }
     const QImage finalImg = m_annotations.exportSelection(m_selection);
     if (!finalImg.isNull()) {
-        // Copy while CaptureOverlay still owns active Wayland keyboard/pointer focus!
         copyImageToSystemClipboard(finalImg);
         emit captureFinished(finalImg, QStringLiteral("截图已复制到剪贴板"));
     }
@@ -1707,7 +1939,7 @@ void CaptureOverlay::resetSelectionToHover() {
     updateHoveredWindow(m_lastMousePos);
     updateToolbarState();
     updateToolbarPosition();
-    setCursor(Qt::CrossCursor);
+    setOverlayCursor(Qt::CrossCursor);
     update();
 }
 

@@ -130,9 +130,12 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    const QString activationId = qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
+
     if (!parser.isSet(daemonOpt)) {
         // Fast IPC path if daemon is already running (~2ms response!)
-        if (subcmd == QLatin1String("gui") && sendCommandToRunningDaemon(QStringLiteral("TriggerCapture"), {delayMs})) {
+        if (subcmd == QLatin1String("gui") &&
+            sendCommandToRunningDaemon(QStringLiteral("TriggerCapture"), {delayMs, activationId})) {
             return 0;
         }
         if (subcmd == QLatin1String("full") &&
@@ -151,7 +154,7 @@ int main(int argc, char *argv[]) {
     if (!daemon.registerDBusService()) {
         // Another instance raced us to D-Bus registration; delegate to it.
         if (subcmd == QLatin1String("gui")) {
-            sendCommandToRunningDaemon(QStringLiteral("TriggerCapture"), {delayMs});
+            sendCommandToRunningDaemon(QStringLiteral("TriggerCapture"), {delayMs, activationId});
         }
         return 0;
     }
