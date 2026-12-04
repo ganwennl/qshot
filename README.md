@@ -1,6 +1,6 @@
 # QShot 轻截
 
-面向 Ubuntu Desktop（GNOME Wayland / X11）自用的原生 Qt6 截图、标注与桌面贴图工具，交互参考 QQ 截图与 Snipaste。
+面向 Ubuntu Desktop（GNOME Wayland / X11）的原生 Qt6 截图、标注与桌面贴图工具，交互参考 QQ 截图与 Snipaste。
 
 ## 功能特点
 
