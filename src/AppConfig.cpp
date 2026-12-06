@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeySequence>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -143,6 +144,22 @@ AppConfig AppConfig::load() {
         }
     }
 
+    const QJsonObject styles = obj.value(QStringLiteral("toolStyles")).toObject();
+    for (auto it = styles.begin(); it != styles.end(); ++it) {
+        bool ok = false;
+        const int tool = it.key().toInt(&ok);
+        const QJsonObject st = it.value().toObject();
+        const QColor c(st.value(QStringLiteral("color")).toString());
+        if (!ok || tool <= 0 || !c.isValid()) {
+            continue;
+        }
+        ToolStyle ts;
+        ts.color = c;
+        ts.sizePreset = qBound(0, st.value(QStringLiteral("size")).toInt(1), 2);
+        ts.filled = st.value(QStringLiteral("filled")).toBool(false);
+        cfg.toolStyles.insert(tool, ts);
+    }
+
     const QJsonObject rec = obj.value(QStringLiteral("recorder")).toObject();
     RecorderSettings &r = cfg.recorder;
     r.regionMode = rec.value(QStringLiteral("regionMode")).toBool(r.regionMode);
@@ -193,6 +210,15 @@ bool AppConfig::save() const {
     obj.insert(QStringLiteral("sizePreset"), qBound(0, sizePreset, 2));
     obj.insert(QStringLiteral("recordShortcut"), recordShortcut);
     obj.insert(QStringLiteral("recordPauseShortcut"), recordPauseShortcut);
+
+    QJsonObject styles;
+    for (auto it = toolStyles.cbegin(); it != toolStyles.cend(); ++it) {
+        styles.insert(QString::number(it.key()), QJsonObject{
+            {QStringLiteral("color"), it.value().color.name(QColor::HexRgb)},
+            {QStringLiteral("size"), qBound(0, it.value().sizePreset, 2)},
+            {QStringLiteral("filled"), it.value().filled}});
+    }
+    obj.insert(QStringLiteral("toolStyles"), styles);
 
     const RecorderSettings &r = recorder;
     QJsonObject rec;
@@ -312,6 +338,116 @@ QString AppConfig::gnomeShortcutToQt(const QString &gnomeBinding) {
     }
     const QKeySequence seq(parts.join(QLatin1Char('+')), QKeySequence::PortableText);
     return seq.toString(QKeySequence::PortableText);
+}
+
+QList<AppConfig::SystemShortcut> AppConfig::parseSystemShortcuts(const QString &listing) {
+    QList<SystemShortcut> out;
+    static const QRegularExpression quoted(QStringLiteral("'([^']*)'"));
+    const QStringList lines = listing.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        // 形如：schema key ['<Alt>F4', '<Super>q']  或  schema key '<Control><Alt>t'
+        const int firstSpace = line.indexOf(QLatin1Char(' '));
+        const int secondSpace = firstSpace < 0 ? -1 : line.indexOf(QLatin1Char(' '), firstSpace + 1);
+        if (secondSpace < 0) {
+            continue;
+        }
+        const QString name = line.left(secondSpace);
+        const QString value = line.mid(secondSpace + 1);
+        auto it = quoted.globalMatch(value);
+        while (it.hasNext()) {
+            const QString accel = it.next().captured(1).trimmed();
+            if (accel.isEmpty() || accel.startsWith(QLatin1Char('/')) || !accel.contains(QLatin1Char('<'))) {
+                // 只关心带修饰键的组合；跳过路径、空值和单键（如 Print、媒体键）
+                if (!(accel.size() > 1 && accel.at(0) == QLatin1Char('F') && accel.mid(1).toInt() > 0)) {
+                    continue;
+                }
+            }
+            const QString portable = gnomeShortcutToQt(accel);
+            if (!portable.isEmpty()) {
+                out.append({name, portable});
+            }
+        }
+    }
+    return out;
+}
+
+QList<AppConfig::SystemShortcut> AppConfig::systemShortcuts() {
+    QString listing;
+    const QStringList schemas = {
+        QStringLiteral("org.gnome.desktop.wm.keybindings"),
+        QStringLiteral("org.gnome.shell.keybindings"),
+        QStringLiteral("org.gnome.mutter.keybindings"),
+        QStringLiteral("org.gnome.mutter.wayland.keybindings"),
+        QStringLiteral("org.gnome.settings-daemon.plugins.media-keys"),
+    };
+    for (const QString &schema : schemas) {
+        bool ok = false;
+        const QString part = runGSettings({QStringLiteral("list-recursively"), schema}, &ok);
+        if (ok) {
+            listing += part + QLatin1Char('\n');
+        }
+    }
+    // 其他软件登记的自定义快捷键（跳过 QShot 自己的）
+    const QString mediaSchema = QStringLiteral("org.gnome.settings-daemon.plugins.media-keys");
+    const QStringList paths = parseGSettingsStringArray(
+        runGSettings({QStringLiteral("get"), mediaSchema, QStringLiteral("custom-keybindings")}));
+    for (const QString &path : paths) {
+        if (path.contains(QLatin1String("/qshot-"))) {
+            continue;
+        }
+        const QString itemSchema = QStringLiteral("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:%1").arg(path);
+        QString name = runGSettings({QStringLiteral("get"), itemSchema, QStringLiteral("name")});
+        name.remove(QLatin1Char('\''));
+        name.replace(QLatin1Char(' '), QLatin1Char('_'));
+        const QString binding = runGSettings({QStringLiteral("get"), itemSchema, QStringLiteral("binding")});
+        listing += QStringLiteral("自定义快捷键 %1 %2\n").arg(name.isEmpty() ? path : name, binding);
+    }
+    return parseSystemShortcuts(listing);
+}
+
+QStringList AppConfig::shortcutConflicts(const QString &portable, const QList<SystemShortcut> &system) {
+    QStringList hits;
+    const QKeySequence mine(portable, QKeySequence::PortableText);
+    if (mine.isEmpty()) {
+        return hits;
+    }
+    for (const SystemShortcut &sc : system) {
+        if (QKeySequence(sc.portable, QKeySequence::PortableText) == mine && !hits.contains(sc.name)) {
+            hits.append(sc.name);
+        }
+    }
+    return hits;
+}
+
+QStringList AppConfig::failedShortcutGrabs(const QDateTime &since) {
+    QProcess proc;
+    proc.start(QStringLiteral("journalctl"),
+               {QStringLiteral("--user"), QStringLiteral("--no-pager"), QStringLiteral("-o"), QStringLiteral("cat"),
+                QStringLiteral("-t"), QStringLiteral("gsd-media-keys"),
+                QStringLiteral("--since"), QStringLiteral("@%1").arg(since.toSecsSinceEpoch())});
+    if (!proc.waitForFinished(3000)) {
+        proc.kill();
+        return {};
+    }
+    QStringList slugs;
+    static const QRegularExpression re(QStringLiteral("Failed to grab accelerator .*custom-keybindings/(qshot-[a-z-]+)/"));
+    const QStringList lines = QString::fromUtf8(proc.readAllStandardOutput()).split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const auto m = re.match(line);
+        if (m.hasMatch() && !slugs.contains(m.captured(1))) {
+            slugs.append(m.captured(1));
+        }
+    }
+    return slugs;
+}
+
+QString AppConfig::shortcutSlugName(const QString &slug) {
+    if (slug == QLatin1String("qshot-capture")) return QStringLiteral("截图");
+    if (slug == QLatin1String("qshot-capture-alt")) return QStringLiteral("备用截图");
+    if (slug == QLatin1String("qshot-pin")) return QStringLiteral("贴图");
+    if (slug == QLatin1String("qshot-record")) return QStringLiteral("录屏 开始/停止");
+    if (slug == QLatin1String("qshot-record-pause")) return QStringLiteral("录屏 暂停/继续");
+    return slug;
 }
 
 bool AppConfig::applyDesktopIntegration(QString *errorOut) const {

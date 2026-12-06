@@ -13,6 +13,7 @@
 #include <QRandomGenerator>
 #include <QScreen>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QThread>
 #include <QTimer>
 #include <QtMath>
@@ -33,6 +34,8 @@ const QString kSessionIface = QStringLiteral("org.freedesktop.portal.Session");
 
 constexpr int kCountdownMs = 3000;
 constexpr qint64 kMinSegmentBytes = 2048;
+constexpr qint64 kStartMinFreeBytes = 1024LL * 1024 * 1024;   // 开始录制至少 1 GB
+constexpr qint64 kStopMinFreeBytes = 400LL * 1024 * 1024;     // 低于 400 MB 自动停止
 
 QString randomToken(const char *prefix) {
     return QStringLiteral("%1_%2").arg(QLatin1String(prefix))
@@ -144,6 +147,48 @@ QRect ScreenRecorder::alignCropRect(const QRect &crop, const QSize &bounds) {
     return QRect(x, y, w, h);
 }
 
+int ScreenRecorder::watermarkMaxFontPx(const QString &text, bool withTime, int frameWidth) {
+    if (frameWidth <= 0) {
+        return 0;
+    }
+    // 估算字符宽度：中日韩等全角字符约 1 个字号宽，其余约 0.6
+    double units = 0;
+    QString full = text;
+    if (withTime) {
+        full += (full.isEmpty() ? QString() : QStringLiteral(" ")) + QStringLiteral("2026-12-06 09:30:00");
+    }
+    for (const QChar ch : full) {
+        units += ch.unicode() >= 0x2E80 ? 1.0 : 0.6;
+    }
+    if (units <= 0) {
+        return 0;
+    }
+    return int(frameWidth * 0.9 / units);
+}
+
+QString ScreenRecorder::uniqueOutputPath(const QString &dir, const QDateTime &when) {
+    const QString base = QStringLiteral("QShot_录屏_%1").arg(when.toString(QStringLiteral("yyyyMMdd_HHmmss")));
+    QString path = QDir(dir).filePath(base + QStringLiteral(".mp4"));
+    for (int i = 2; QFileInfo::exists(path) && i < 1000; ++i) {
+        path = QDir(dir).filePath(QStringLiteral("%1_%2.mp4").arg(base).arg(i));
+    }
+    return path;
+}
+
+qint64 ScreenRecorder::freeBytes(const QString &path) {
+    QString probe = path;
+    while (!probe.isEmpty() && !QFileInfo::exists(probe)) {
+        const QString parent = QFileInfo(probe).absolutePath();
+        if (parent == probe) {
+            break;
+        }
+        probe = parent;
+    }
+    QStorageInfo info(probe.isEmpty() ? QDir::homePath() : probe);
+    info.refresh();
+    return info.isValid() ? info.bytesAvailable() : -1;
+}
+
 QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize *outputSize) {
     const RecorderSettings &s = req.settings;
     QStringList a = req.videoSource;
@@ -183,7 +228,12 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
     const QString wmText = sanitizeOverlayText(s.watermarkText);
     if (s.watermarkEnabled && (!wmText.isEmpty() || s.watermarkWithTime)) {
         const qreal scale = outSize.height() > 0 ? outSize.height() / 1080.0 : 1.0;
-        const int fontPx = qMax(8, qRound(s.watermarkFontSize * scale));
+        int fontPx = qMax(8, qRound(s.watermarkFontSize * scale));
+        // 防呆：字号太大放不下时自动缩小到画面宽度的 90% 以内
+        const int maxFont = watermarkMaxFontPx(wmText, s.watermarkWithTime, outSize.width());
+        if (maxFont > 0 && fontPx > maxFont) {
+            fontPx = qMax(8, maxFont);
+        }
         const int pad = qMax(6, qRound(24 * scale));
         const int alpha = qBound(26, qRound(s.watermarkOpacity * 2.55), 255);
         const QColor c = s.watermarkColor.isValid() ? s.watermarkColor : QColor(Qt::white);
@@ -368,14 +418,39 @@ bool ScreenRecorder::start(const RecordJob &job) {
                                   .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"))));
     if (!QDir().mkpath(m_tempDir)) {
         emit failed(QStringLiteral("无法创建临时目录 %1").arg(m_tempDir));
-        return false;
+        m_tempDir.clear();
+        return true;
     }
     if (m_job.outputPath.isEmpty()) {
         const QString dir = m_job.settings.videoDirectory.isEmpty()
             ? RecorderSettings::defaultVideoDirectory()
             : m_job.settings.videoDirectory;
-        m_job.outputPath = QDir(dir).filePath(
-            QStringLiteral("QShot_录屏_%1.mp4").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
+        m_job.outputPath = uniqueOutputPath(dir, QDateTime::currentDateTime());
+    }
+    {
+        const QString outDir = QFileInfo(m_job.outputPath).absolutePath();
+        if (!QDir().mkpath(outDir) || !QFileInfo(outDir).isWritable()) {
+            cleanupTemp();
+            emit failed(QStringLiteral("保存目录无法写入：%1\n请在录屏面板换一个保存目录。").arg(outDir));
+            return true;
+        }
+    }
+    {
+        // 防呆：保存目录和临时目录所在磁盘空间不足时不开始
+        const qint64 outFree = freeBytes(QFileInfo(m_job.outputPath).absolutePath());
+        const qint64 tmpFree = freeBytes(m_tempDir);
+        const qint64 minFree = qMin(outFree < 0 ? kStartMinFreeBytes : outFree, tmpFree < 0 ? kStartMinFreeBytes : tmpFree);
+        if (minFree < kStartMinFreeBytes) {
+            cleanupTemp();
+            emit failed(QStringLiteral("磁盘剩余空间只有 %1 MB，至少需要 %2 MB 才能开始录制，请清理磁盘或更换保存目录。")
+                            .arg(minFree / (1024 * 1024)).arg(kStartMinFreeBytes / (1024 * 1024)));
+            return true;
+        }
+    }
+    if (!m_diskTimer) {
+        m_diskTimer = new QTimer(this);
+        m_diskTimer->setInterval(5000);
+        connect(m_diskTimer, &QTimer::timeout, this, &ScreenRecorder::checkDiskSpace);
     }
 
     setState(State::Starting);
@@ -706,6 +781,7 @@ void ScreenRecorder::startSegment() {
     }
     m_runTimer.start();
     m_segmentWallTimer.start();
+    m_diskTimer->start();
     setState(State::Recording);
 }
 
@@ -784,6 +860,26 @@ void ScreenRecorder::onSegmentFinished(QProcess *proc, int exitCode, QProcess::E
     if (m_finalizeAfterSegment) {
         m_finalizeAfterSegment = false;
         finalize();
+    }
+}
+
+void ScreenRecorder::checkDiskSpace() {
+    if (m_state != State::Recording && m_state != State::Paused) {
+        m_diskTimer->stop();
+        return;
+    }
+    const qint64 outFree = freeBytes(QFileInfo(m_job.outputPath).absolutePath());
+    const qint64 tmpFree = freeBytes(m_tempDir);
+    qint64 minFree = -1;
+    for (qint64 v : {outFree, tmpFree}) {
+        if (v >= 0 && (minFree < 0 || v < minFree)) {
+            minFree = v;
+        }
+    }
+    if (minFree >= 0 && minFree < kStopMinFreeBytes) {
+        // 合并 MP4 还需要和录像差不多大的空间，留出余量后自动停止
+        emit notice(QStringLiteral("磁盘空间快满了（剩余 %1 MB），已自动停止录制并保存。").arg(minFree / (1024 * 1024)));
+        stop();
     }
 }
 

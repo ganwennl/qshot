@@ -7,6 +7,9 @@
 #include "ScreenRecorder.h"
 #include "SettingsDialog.h"
 
+#include <QDateTime>
+#include <QDeadlineTimer>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
 #include <QSystemTrayIcon>
@@ -49,6 +52,8 @@ private:
     void onRecorderStateChanged(ScreenRecorder::State state);
     void showControlBar();
     void updateTrayIconForRecording();
+    bool confirmDiscard();
+    void checkShortcutGrabs(const QDateTime &since);
 
     AppConfig m_config;
     QSystemTrayIcon *m_trayIcon = nullptr;
@@ -64,6 +69,11 @@ private:
     QTimer *m_trayTooltipTimer = nullptr;
     HardwareProbe *m_hwProbe = nullptr;
     HardwareInfo m_hwInfo;
+    QTimer *m_blinkTimer = nullptr;
+    bool m_blinkOn = true;
+    QDeadlineTimer m_countdownDeadline{QDeadlineTimer::Forever};
+    QElapsedTimer m_lastRecordToggle;
+    QElapsedTimer m_lastPauseToggle;
 };
 
 } // namespace qshot

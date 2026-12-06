@@ -777,7 +777,11 @@ void CaptureOverlay::setupToolbarUi() {
     m_fillToggleBtn->setFixedSize(26, 26);
     m_fillToggleBtn->setToolTip(QStringLiteral("切换半透明填充 / 空心边框"));
     connect(m_fillToggleBtn, &QToolButton::toggled, this, [this](bool checked) {
+        if (m_shapeFilled == checked) {
+            return; // updateToolbarState 同步按钮时不算用户改动
+        }
         m_shapeFilled = checked;
+        persistCurrentStyle();
         if (m_selectedItemId != -1) {
             if (AnnotationItem *it = m_annotations.findItem(m_selectedItemId)) {
                 if (it->type == ToolType::Rectangle || it->type == ToolType::Ellipse) {
@@ -935,6 +939,7 @@ void CaptureOverlay::selectTool(ToolType tool) {
     m_activeTool = tool;
     if (tool != ToolType::None) {
         m_selectedItemId = -1;
+        applyRememberedStyle(tool);
     }
     updateToolbarState();
     updateCursorForPosition(m_lastMousePos);
@@ -942,9 +947,35 @@ void CaptureOverlay::selectTool(ToolType tool) {
     requestSmartRepaint();
 }
 
+void CaptureOverlay::applyRememberedStyle(ToolType tool) {
+    const auto it = m_config.toolStyles.constFind(static_cast<int>(tool));
+    if (it == m_config.toolStyles.cend()) {
+        return;
+    }
+    m_currentColor = it->color.isValid() ? it->color : m_currentColor;
+    m_sizePreset = qBound(0, it->sizePreset, 2);
+    m_shapeFilled = it->filled;
+}
+
+void CaptureOverlay::persistCurrentStyle() {
+    int tool = static_cast<int>(m_activeTool);
+    if (m_textEditor && m_textEditor->isVisible()) {
+        tool = static_cast<int>(ToolType::Text);
+    } else if (m_selectedItemId != -1) {
+        if (const AnnotationItem *it = m_annotations.findItem(m_selectedItemId)) {
+            tool = static_cast<int>(it->type);
+        }
+    }
+    if (tool > 0) {
+        m_config.toolStyles.insert(tool, ToolStyle{m_currentColor, m_sizePreset, m_shapeFilled});
+    }
+    m_config.defaultColor = m_currentColor;
+    m_config.sizePreset = m_sizePreset;
+    emit styleChanged(tool, m_currentColor, m_sizePreset, m_shapeFilled);
+}
+
 void CaptureOverlay::selectColor(const QColor &color) {
     m_currentColor = color;
-    emit configStyleChanged(m_currentColor, m_sizePreset);
 
     if (m_textEditor && m_textEditor->isVisible()) {
         m_textEditor->setStyleSheet(QStringLiteral(
@@ -962,6 +993,7 @@ void CaptureOverlay::selectColor(const QColor &color) {
             it->color = color;
         }
     }
+    persistCurrentStyle();
     updateToolbarState();
     setFocus();
     update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));
@@ -969,7 +1001,6 @@ void CaptureOverlay::selectColor(const QColor &color) {
 
 void CaptureOverlay::selectSizePreset(int preset) {
     m_sizePreset = qBound(0, preset, 2);
-    emit configStyleChanged(m_currentColor, m_sizePreset);
 
     if (m_textEditor && m_textEditor->isVisible()) {
         QFont f(QStringLiteral("Noto Sans CJK SC"));
@@ -986,6 +1017,7 @@ void CaptureOverlay::selectSizePreset(int preset) {
             }
         }
     }
+    persistCurrentStyle();
     updateToolbarState();
     setFocus();
     update(m_selection.normalized().toAlignedRect().adjusted(-12, -12, 12, 12));

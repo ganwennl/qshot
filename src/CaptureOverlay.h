@@ -34,7 +34,8 @@ signals:
     void captureFinished(const QImage &finalImage, const QString &message);
     void pinRequested(const QImage &pinnedImage, const QRect &globalLogicalRect);
     void captureCanceled();
-    void configStyleChanged(const QColor &color, int sizePreset);
+    // 样式改动：tool 为 ToolType 数值（0 表示未选工具）
+    void styleChanged(int tool, const QColor &color, int sizePreset, bool filled);
 
 protected:
     bool event(QEvent *event) override;
@@ -90,6 +91,8 @@ private:
     void selectTool(ToolType tool);
     void selectColor(const QColor &color);
     void selectSizePreset(int preset);
+    void persistCurrentStyle();
+    void applyRememberedStyle(ToolType tool);
 
     void updateHoveredWindow(const QPointF &localPos);
     ResizeHandle hitTestSelectionHandles(const QPointF &pos) const;

@@ -15,11 +15,135 @@
 #include <QPainterPath>
 #include <QScreen>
 #include <QStandardItemModel>
+#include <QStorageInfo>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
 
 namespace qshot {
+
+QString expandHomePath(const QString &raw) {
+    QString p = raw.trimmed();
+    if (p == QLatin1String("~")) {
+        return QDir::homePath();
+    }
+    if (p.startsWith(QLatin1String("~/"))) {
+        p = QDir::homePath() + p.mid(1);
+    }
+    return p;
+}
+
+QIcon recordGlyphIcon(RecordGlyph glyph, int number) {
+    QIcon icon;
+    for (int px : {16, 20, 22, 24, 32, 48, 64}) {
+        QPixmap pm(px, px);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const qreal s = px;
+        const QRectF disc(s * 0.06, s * 0.06, s * 0.88, s * 0.88);
+        const qreal ring = qMax(1.0, s / 16.0);
+        auto drawDisc = [&](const QColor &fill) {
+            p.setPen(QPen(Qt::white, ring));
+            p.setBrush(fill);
+            p.drawEllipse(disc.adjusted(ring / 2, ring / 2, -ring / 2, -ring / 2));
+        };
+        auto bars = [&](const QColor &c, qreal scale) {
+            const qreal w = s * 0.13 * scale;
+            const qreal h = s * 0.42 * scale;
+            const QPointF c0 = disc.center();
+            p.setPen(Qt::NoPen);
+            p.setBrush(c);
+            p.drawRoundedRect(QRectF(c0.x() - w * 1.5, c0.y() - h / 2, w, h), w * 0.3, w * 0.3);
+            p.drawRoundedRect(QRectF(c0.x() + w * 0.5, c0.y() - h / 2, w, h), w * 0.3, w * 0.3);
+        };
+        auto triangle = [&](const QColor &c, qreal scale) {
+            const QPointF c0 = disc.center();
+            const qreal h = s * 0.44 * scale;
+            QPolygonF tri;
+            tri << QPointF(c0.x() - h * 0.38, c0.y() - h / 2) << QPointF(c0.x() + h * 0.55, c0.y())
+                << QPointF(c0.x() - h * 0.38, c0.y() + h / 2);
+            p.setPen(Qt::NoPen);
+            p.setBrush(c);
+            p.drawPolygon(tri);
+        };
+        switch (glyph) {
+        case RecordGlyph::Recording:
+        case RecordGlyph::RecordingDim: {
+            // 录制中：红色实心圆 + 白色内点（标准“录制”符号），闪烁时变暗
+            drawDisc(glyph == RecordGlyph::Recording ? QColor(0xEF, 0x44, 0x44) : QColor(0x99, 0x1B, 0x1B));
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::white);
+            const qreal d = s * 0.30;
+            p.drawEllipse(QRectF(disc.center().x() - d / 2, disc.center().y() - d / 2, d, d));
+            break;
+        }
+        case RecordGlyph::Paused:
+            // 暂停中：琥珀色圆 + 两道竖条
+            drawDisc(QColor(0xF5, 0x9E, 0x0B));
+            bars(Qt::white, 1.0);
+            break;
+        case RecordGlyph::Starting: {
+            // 准备中/倒计时：灰蓝色圆 + 数字（无数字时画沙漏点）
+            drawDisc(QColor(0x47, 0x55, 0x69));
+            p.setPen(Qt::white);
+            if (number > 0) {
+                QFont f(QStringLiteral("Noto Sans CJK SC"));
+                f.setBold(true);
+                f.setPixelSize(qMax(7, int(s * 0.58)));
+                p.setFont(f);
+                p.drawText(disc, Qt::AlignCenter, QString::number(number));
+            } else {
+                p.setPen(Qt::NoPen);
+                p.setBrush(Qt::white);
+                const qreal d = s * 0.12;
+                for (int i = -1; i <= 1; ++i) {
+                    p.drawEllipse(QRectF(disc.center().x() + i * d * 1.7 - d / 2, disc.center().y() - d / 2, d, d));
+                }
+            }
+            break;
+        }
+        case RecordGlyph::Saving: {
+            // 保存中：蓝色圆 + 向下箭头
+            drawDisc(QColor(0x25, 0x63, 0xEB));
+            const QPointF c0 = disc.center();
+            p.setPen(QPen(Qt::white, qMax(1.2, s * 0.09), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(c0.x(), c0.y() - s * 0.22), QPointF(c0.x(), c0.y() + s * 0.12));
+            p.drawLine(QPointF(c0.x() - s * 0.14, c0.y() - s * 0.01), QPointF(c0.x(), c0.y() + s * 0.13));
+            p.drawLine(QPointF(c0.x() + s * 0.14, c0.y() - s * 0.01), QPointF(c0.x(), c0.y() + s * 0.13));
+            p.drawLine(QPointF(c0.x() - s * 0.18, c0.y() + s * 0.24), QPointF(c0.x() + s * 0.18, c0.y() + s * 0.24));
+            break;
+        }
+        case RecordGlyph::Pause:
+            bars(Qt::white, 1.5);
+            break;
+        case RecordGlyph::Resume:
+            triangle(QColor(0x4A, 0xDE, 0x80), 1.5);
+            break;
+        case RecordGlyph::Stop: {
+            const qreal d = s * 0.52;
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::white);
+            p.drawRoundedRect(QRectF((s - d) / 2, (s - d) / 2, d, d), d * 0.15, d * 0.15);
+            break;
+        }
+        case RecordGlyph::Discard: {
+            p.setPen(QPen(QColor(0xFC, 0xA5, 0xA5), qMax(1.2, s * 0.1), Qt::SolidLine, Qt::RoundCap));
+            const qreal m = s * 0.28;
+            p.drawLine(QPointF(m, m), QPointF(s - m, s - m));
+            p.drawLine(QPointF(s - m, m), QPointF(m, s - m));
+            break;
+        }
+        case RecordGlyph::Hide:
+            p.setPen(QPen(Qt::white, qMax(1.2, s * 0.1), Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(s * 0.25, s * 0.62), QPointF(s * 0.75, s * 0.62));
+            break;
+        }
+        p.end();
+        icon.addPixmap(pm);
+    }
+    return icon;
+}
 
 QString formatDuration(qint64 ms) {
     const qint64 total = qMax<qint64>(0, ms / 1000);
@@ -319,13 +443,27 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     hint->setStyleSheet(QStringLiteral("color: #64748B; font-size: 12px;"));
     main->addWidget(hint);
 
+    m_errorLabel = new QLabel(this);
+    m_errorLabel->setWordWrap(true);
+    m_errorLabel->setStyleSheet(QStringLiteral("color: #DC2626; font-weight: bold;"));
+    m_errorLabel->hide();
+    main->addWidget(m_errorLabel);
+
     auto *buttons = new QDialogButtonBox(this);
     auto *startBtn = buttons->addButton(QStringLiteral("● 开始录制"), QDialogButtonBox::AcceptRole);
+    m_startBtn = startBtn;
     startBtn->setDefault(true);
     startBtn->setStyleSheet(QStringLiteral("QPushButton { color: white; background: #E11D48; border-radius: 4px; padding: 5px 16px; font-weight: bold; }"
-                                           "QPushButton:hover { background: #BE123C; }"));
+                                           "QPushButton:hover { background: #BE123C; }"
+                                           "QPushButton:disabled { background: #FDA4AF; }"));
     buttons->addButton(QStringLiteral("取消"), QDialogButtonBox::RejectRole);
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        const QString err = validationError();
+        if (!err.isEmpty()) {
+            m_errorLabel->setText(err);
+            m_errorLabel->show();
+            return;
+        }
         emit startRequested(settings());
         accept();
     });
@@ -341,6 +479,7 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     connect(m_wmTime, &QCheckBox::toggled, this, refresh);
     connect(m_micVolume, &QSlider::valueChanged, this, refresh);
     connect(m_audioCombo, &QComboBox::currentIndexChanged, this, refresh);
+    connect(m_dirEdit, &QLineEdit::textChanged, this, refresh);
     auto plan = [this]() { refreshPlan(); };
     connect(m_fpsCombo, &QComboBox::currentIndexChanged, this, plan);
     connect(m_encoderCombo, &QComboBox::currentIndexChanged, this, plan);
@@ -434,8 +573,8 @@ RecorderSettings RecordDialog::settings() const {
     s.encoder = m_encoderCombo->currentData().toInt();
     s.countdown = m_countdownCheck->isChecked();
     s.showControlBar = m_controlBarCheck->isChecked();
-    s.videoDirectory = m_dirEdit->text().trimmed().isEmpty() ? RecorderSettings::defaultVideoDirectory()
-                                                             : m_dirEdit->text().trimmed();
+    const QString dir = expandHomePath(m_dirEdit->text());
+    s.videoDirectory = dir.isEmpty() ? RecorderSettings::defaultVideoDirectory() : QDir::cleanPath(dir);
     s.watermarkEnabled = m_wmGroup->isChecked();
     s.watermarkText = m_wmText->text().trimmed();
     s.watermarkPosition = m_wmPos->currentIndex();
@@ -466,6 +605,46 @@ void RecordDialog::refreshPreview() {
     m_micHint->setText(hints.join(QLatin1Char('\n')));
     m_micHint->setVisible(!hints.isEmpty());
     m_preview->setSettings(settings());
+
+    if (m_errorLabel && m_startBtn) {
+        const QString err = validationError();
+        m_errorLabel->setText(err);
+        m_errorLabel->setVisible(!err.isEmpty());
+        m_startBtn->setEnabled(err.isEmpty());
+        m_startBtn->setToolTip(err);
+    }
+}
+
+QString RecordDialog::validationError() const {
+    // 防呆：开始前把会导致录制失败或白录的设置拦下来
+    if (m_wmGroup->isChecked() && m_wmText->text().trimmed().isEmpty() && !m_wmTime->isChecked()) {
+        return QStringLiteral("已勾选文字水印但没有填写文字：请填写，或勾选“附加实时日期时间”，或取消水印。");
+    }
+    const QString dir = expandHomePath(m_dirEdit->text());
+    if (dir.isEmpty() || !QDir::isAbsolutePath(dir)) {
+        return QStringLiteral("保存目录必须是完整路径，例如 %1").arg(RecorderSettings::defaultVideoDirectory());
+    }
+    QString probe = dir;
+    while (!QFileInfo::exists(probe)) {
+        const QString parent = QFileInfo(probe).absolutePath();
+        if (parent == probe) {
+            break;
+        }
+        probe = parent;
+    }
+    const QFileInfo pi(probe);
+    if (!pi.isDir() || !pi.isWritable()) {
+        return QStringLiteral("保存目录无法写入：%1").arg(dir);
+    }
+    QStorageInfo storage(probe);
+    if (storage.isValid() && storage.bytesAvailable() < 1024LL * 1024 * 1024) {
+        return QStringLiteral("保存目录所在磁盘只剩 %1 MB，至少需要 1024 MB。").arg(storage.bytesAvailable() / (1024 * 1024));
+    }
+    const int mode = m_audioCombo->currentIndex();
+    if (mode == RecorderSettings::AudioMic && m_micCombo->property("micCount").toInt() == 0) {
+        return QStringLiteral("没有检测到麦克风：请插上麦克风后点“刷新”，或把“录制”改成不含麦克风的选项。");
+    }
+    return {};
 }
 
 void RecordDialog::pickColor() {
@@ -493,7 +672,7 @@ RegionSelector::RegionSelector(QScreen *screen, const QRect &initialGlobal, QWid
         m_dpr = scr->devicePixelRatio();
         setGeometry(scr->geometry());
         const QRect local = initialGlobal.translated(-m_origin).intersected(QRect(QPoint(0, 0), scr->geometry().size()));
-        if (local.width() >= 16 && local.height() >= 16) {
+        if (local.width() >= 32 && local.height() >= 32) {
             m_sel = local;
         }
     }
@@ -570,7 +749,8 @@ void RegionSelector::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void RegionSelector::mouseReleaseEvent(QMouseEvent *) {
-    if (m_drag == Drag::Create && (m_sel.width() < 16 || m_sel.height() < 16)) {
+    if (m_drag == Drag::Create && (m_sel.width() < 32 || m_sel.height() < 32)) {
+        // 防呆：误点或太小的框不算，保留上一次的选区
         m_sel = m_pressSel;
         update();
     }
@@ -682,7 +862,11 @@ RecordControlBar::RecordControlBar(std::function<qint64()> elapsedFn, QWidget *p
     lay->setContentsMargins(14, 8, 10, 8);
     lay->setSpacing(8);
     m_dot = new QLabel(this);
-    m_dot->setFixedSize(12, 12);
+    m_dot->setFixedSize(16, 16);
+    m_state = new QLabel(this);
+    m_state->setStyleSheet(QStringLiteral("color: #FCA5A5; font-weight: bold;"));
+    m_state->setMinimumWidth(QFontMetrics(m_state->font()).horizontalAdvance(QStringLiteral("已暂停")) + 6);
+    m_state->setText(QStringLiteral("录制中"));
     m_time = new QLabel(QStringLiteral("00:00:00"), this);
     QFont tf(QStringLiteral("Noto Sans Mono"));
     tf.setPixelSize(16);
@@ -703,10 +887,20 @@ RecordControlBar::RecordControlBar(std::function<qint64()> elapsedFn, QWidget *p
         b->setFocusPolicy(Qt::NoFocus);
     }
     stopBtn->setStyleSheet(btnCss + QStringLiteral("QPushButton { background: #E11D48; } QPushButton:hover { background: #BE123C; }"));
+    m_pauseBtn->setIcon(recordGlyphIcon(RecordGlyph::Pause));
+    stopBtn->setIcon(recordGlyphIcon(RecordGlyph::Stop));
+    discardBtn->setIcon(recordGlyphIcon(RecordGlyph::Discard));
+    hideBtn->setIcon(recordGlyphIcon(RecordGlyph::Hide));
+    for (QPushButton *b : {m_pauseBtn, stopBtn, discardBtn, hideBtn}) {
+        b->setIconSize(QSize(14, 14));
+    }
+    m_pauseBtn->setToolTip(QStringLiteral("暂停 / 继续录制"));
+    stopBtn->setToolTip(QStringLiteral("停止并保存"));
     hideBtn->setToolTip(QStringLiteral("隐藏控制条，可从托盘图标重新显示"));
     discardBtn->setToolTip(QStringLiteral("放弃本次录制，不保存文件"));
 
     lay->addWidget(m_dot);
+    lay->addWidget(m_state);
     lay->addWidget(m_time);
     lay->addSpacing(6);
     lay->addWidget(m_pauseBtn);
@@ -729,15 +923,19 @@ RecordControlBar::RecordControlBar(std::function<qint64()> elapsedFn, QWidget *p
 void RecordControlBar::setPaused(bool paused) {
     m_paused = paused;
     m_pauseBtn->setText(paused ? QStringLiteral("继续") : QStringLiteral("暂停"));
+    m_pauseBtn->setIcon(recordGlyphIcon(paused ? RecordGlyph::Resume : RecordGlyph::Pause));
+    m_state->setText(paused ? QStringLiteral("已暂停") : QStringLiteral("录制中"));
+    m_state->setStyleSheet(paused ? QStringLiteral("color: #FCD34D; font-weight: bold;")
+                                  : QStringLiteral("color: #FCA5A5; font-weight: bold;"));
     tick();
 }
 
 void RecordControlBar::tick() {
     m_blink = !m_blink;
     m_time->setText(formatDuration(m_elapsedFn ? m_elapsedFn() : 0));
-    const QString color = m_paused ? QStringLiteral("#F59E0B")
-                                   : (m_blink ? QStringLiteral("#EF4444") : QStringLiteral("#7F1D1D"));
-    m_dot->setStyleSheet(QStringLiteral("background: %1; border-radius: 6px;").arg(color));
+    const RecordGlyph g = m_paused ? RecordGlyph::Paused
+                                   : (m_blink ? RecordGlyph::Recording : RecordGlyph::RecordingDim);
+    m_dot->setPixmap(recordGlyphIcon(g).pixmap(16, 16));
 }
 
 void RecordControlBar::paintEvent(QPaintEvent *) {

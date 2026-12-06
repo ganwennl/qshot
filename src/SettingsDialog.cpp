@@ -137,14 +137,101 @@ void SettingsDialog::browseSaveDirectory() {
     }
 }
 
+namespace {
+
+bool isFunctionKey(const QKeySequence &seq) {
+    if (seq.isEmpty()) {
+        return false;
+    }
+    const Qt::Key key = seq[0].key();
+    return key >= Qt::Key_F1 && key <= Qt::Key_F35;
+}
+
+bool hasModifier(const QKeySequence &seq) {
+    if (seq.isEmpty()) {
+        return false;
+    }
+    const Qt::KeyboardModifiers mods = seq[0].keyboardModifiers();
+    return mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+}
+
+} // namespace
+
+QString SettingsDialog::shortcutProblem(const QList<QPair<QString, QString>> &named) {
+    QMap<QString, QString> seen;
+    for (const auto &item : named) {
+        const QKeySequence seq(item.second, QKeySequence::PortableText);
+        if (seq.isEmpty()) {
+            continue;
+        }
+        if (!hasModifier(seq) && !isFunctionKey(seq) && seq[0].key() != Qt::Key_Print) {
+            return QStringLiteral("“%1”的快捷键 %2 没有 Ctrl/Alt/Super，平时打字就会误触发。\n请加上 Ctrl 或 Alt 等组合键。")
+                .arg(item.first, seq.toString(QKeySequence::NativeText));
+        }
+        const QString canonical = seq.toString(QKeySequence::PortableText);
+        if (seen.contains(canonical)) {
+            return QStringLiteral("“%1”和“%2”用了同一个快捷键 %3，按下时只能触发其中一个。\n请改成不同的组合键。")
+                .arg(seen.value(canonical), item.first, seq.toString(QKeySequence::NativeText));
+        }
+        seen.insert(canonical, item.first);
+    }
+    return {};
+}
+
 void SettingsDialog::onAccept() {
+    const QList<QPair<QString, QString>> named = {
+        {QStringLiteral("主截图"), m_captureEdit->keySequence().toString(QKeySequence::PortableText).trimmed()},
+        {QStringLiteral("备用截图"), m_secondaryCaptureEdit->keySequence().toString(QKeySequence::PortableText).trimmed()},
+        {QStringLiteral("贴图"), m_pinEdit->keySequence().toString(QKeySequence::PortableText).trimmed()},
+        {QStringLiteral("录屏 开始/停止"), m_recordEdit->keySequence().toString(QKeySequence::PortableText).trimmed()},
+        {QStringLiteral("录屏 暂停/继续"), m_recordPauseEdit->keySequence().toString(QKeySequence::PortableText).trimmed()},
+    };
+    if (named.first().second.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("快捷键"), QStringLiteral("主截图快捷键不能为空，否则无法用键盘截图。"));
+        return;
+    }
+    const QString problem = shortcutProblem(named);
+    if (!problem.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("快捷键冲突"), problem);
+        return;
+    }
+    // 与系统快捷键撞车时提示（系统会优先占用，QShot 的就不灵了）
+    {
+        const QList<AppConfig::SystemShortcut> system = AppConfig::systemShortcuts();
+        QStringList lines;
+        for (const auto &item : named) {
+            const QStringList hits = AppConfig::shortcutConflicts(item.second, system);
+            if (!hits.isEmpty()) {
+                lines << QStringLiteral("· %1（%2）已被系统使用：%3")
+                             .arg(item.first,
+                                  QKeySequence(item.second, QKeySequence::PortableText).toString(QKeySequence::NativeText),
+                                  hits.join(QStringLiteral("、")));
+            }
+        }
+        if (!lines.isEmpty()) {
+            const auto answer = QMessageBox::question(
+                this, QStringLiteral("快捷键可能无效"),
+                QStringLiteral("下面的快捷键和系统已有快捷键相同，按下时可能不会触发 QShot：\n\n%1\n\n仍然保存吗？")
+                    .arg(lines.join(QLatin1Char('\n'))),
+                QMessageBox::Save | QMessageBox::Cancel, QMessageBox::Cancel);
+            if (answer != QMessageBox::Save) {
+                return;
+            }
+        }
+    }
     m_result.captureShortcut = m_captureEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.secondaryCaptureShortcut = m_secondaryCaptureEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.pinShortcut = m_pinEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.recordShortcut = m_recordEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.recordPauseShortcut = m_recordPauseEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
-    // 录屏参数在录屏面板里改，这里以磁盘上最新的为准，避免覆盖
-    m_result.recorder = AppConfig::load().recorder;
+    // 标注样式、录屏参数在别处实时保存，这里以磁盘上最新的为准，避免把它们覆盖回旧值
+    {
+        const AppConfig disk = AppConfig::load();
+        m_result.recorder = disk.recorder;
+        m_result.defaultColor = disk.defaultColor;
+        m_result.sizePreset = disk.sizePreset;
+        m_result.toolStyles = disk.toolStyles;
+    }
     m_result.saveDirectory = m_saveDirEdit->text().trimmed().isEmpty()
         ? AppConfig::defaultSaveDirectory()
         : m_saveDirEdit->text().trimmed();

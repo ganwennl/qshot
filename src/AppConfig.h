@@ -2,10 +2,21 @@
 
 #include <QColor>
 #include <QKeySequence>
+#include <QMap>
 #include <QRect>
+#include <QDateTime>
+#include <QList>
 #include <QString>
+#include <QStringList>
 
 namespace qshot {
+
+// 截图标注每种工具各自记住的样式（键为 ToolType 数值）
+struct ToolStyle {
+    QColor color;
+    int sizePreset = 1;
+    bool filled = false;
+};
 
 // 录屏设置（录屏面板中修改，单独保存在 config.json 的 recorder 节点）
 struct RecorderSettings {
@@ -49,6 +60,7 @@ struct AppConfig {
     bool autostart = true;
     QColor defaultColor = QColor(0xFF, 0x3B, 0x30);
     int sizePreset = 1; // 0 = Small, 1 = Medium, 2 = Large
+    QMap<int, ToolStyle> toolStyles;
     RecorderSettings recorder;
 
     static QString configFilePath();
@@ -60,6 +72,18 @@ struct AppConfig {
 
     static QString qtShortcutToGnome(const QString &portableShortcut);
     static QString gnomeShortcutToQt(const QString &gnomeBinding);
+
+    // 防呆：检查快捷键与系统（GNOME 窗口管理/Shell/媒体键/其他自定义快捷键）是否撞车
+    struct SystemShortcut {
+        QString name;      // gsettings 键名，例如 "org.gnome.desktop.wm.keybindings close"
+        QString portable;  // Qt PortableText，例如 "Alt+F4"
+    };
+    static QList<SystemShortcut> parseSystemShortcuts(const QString &gsettingsListing);
+    static QList<SystemShortcut> systemShortcuts();
+    static QStringList shortcutConflicts(const QString &portable, const QList<SystemShortcut> &system);
+    // 从 gsd-media-keys 日志里找出 since 之后抢键失败的 QShot 快捷键（返回 slug，如 qshot-record）
+    static QStringList failedShortcutGrabs(const QDateTime &since);
+    static QString shortcutSlugName(const QString &slug);
 
     bool applyDesktopIntegration(QString *errorOut = nullptr) const;
     bool syncGnomeShortcuts(QString *errorOut = nullptr) const;

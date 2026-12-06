@@ -11,6 +11,8 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QMenu>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QPainter>
 #include <QPixmap>
 #include <QProcess>
@@ -49,10 +51,17 @@ QShotDaemon::QShotDaemon(QObject *parent)
         m_config.applyDesktopIntegration();
     }
     ScreenCapturer::ensurePortalScreenshotPermission();
+    {
+        // 启动后检查快捷键是否被系统抢走（gsd-media-keys 启动/重载时会记录失败）
+        const QDateTime since = QDateTime::currentDateTime().addSecs(-120);
+        QTimer::singleShot(6000, this, [this, since]() { checkShortcutGrabs(since); });
+    }
 
     m_recorder = new ScreenRecorder(this);
     connect(m_recorder, &ScreenRecorder::stateChanged, this, &QShotDaemon::onRecorderStateChanged);
-    connect(m_recorder, &ScreenRecorder::countdownStarted, this, [](int seconds) {
+    connect(m_recorder, &ScreenRecorder::countdownStarted, this, [this](int seconds) {
+        m_countdownDeadline = QDeadlineTimer(seconds * 1000);
+        updateTrayIconForRecording();
         QScreen *scr = QGuiApplication::screenAt(QCursor::pos());
         auto *overlay = new CountdownOverlay(scr, seconds);
         overlay->showFullScreen();
@@ -107,6 +116,14 @@ QShotDaemon::QShotDaemon(QObject *parent)
         connect(loader, &QThread::finished, loader, &QObject::deleteLater);
         loader->start(QThread::LowPriority);
     }
+
+    // 托盘图标动画：录制中红点闪烁，倒计时显示剩余秒数
+    m_blinkTimer = new QTimer(this);
+    m_blinkTimer->setInterval(600);
+    connect(m_blinkTimer, &QTimer::timeout, this, [this]() {
+        m_blinkOn = !m_blinkOn;
+        updateTrayIconForRecording();
+    });
 
     m_trayTooltipTimer = new QTimer(this);
     m_trayTooltipTimer->setInterval(1000);
@@ -211,7 +228,11 @@ void QShotDaemon::updateTrayMenu() {
         auto *actStop = menu->addAction(QStringLiteral("停止录制并保存%1").arg(recHint));
         connect(actStop, &QAction::triggered, this, &QShotDaemon::StopRecording);
         auto *actDiscard = menu->addAction(QStringLiteral("放弃本次录制"));
-        connect(actDiscard, &QAction::triggered, this, [this]() { m_recorder->discard(); });
+        connect(actDiscard, &QAction::triggered, this, [this]() {
+            if (confirmDiscard()) {
+                m_recorder->discard();
+            }
+        });
         auto *actBar = menu->addAction(QStringLiteral("显示录制控制条"));
         connect(actBar, &QAction::triggered, this, &QShotDaemon::showControlBar);
     } else if (recState == ScreenRecorder::State::Finalizing) {
@@ -299,10 +320,13 @@ void QShotDaemon::executeInteractiveCapture() {
 
     m_activeOverlay = new CaptureOverlay(desktop, m_config, targetScreen);
 
-    connect(m_activeOverlay, &CaptureOverlay::configStyleChanged, this,
-            [this](const QColor &color, int sizePreset) {
+    connect(m_activeOverlay, &CaptureOverlay::styleChanged, this,
+            [this](int tool, const QColor &color, int sizePreset, bool filled) {
                 m_config.defaultColor = color;
                 m_config.sizePreset = sizePreset;
+                if (tool > 0) {
+                    m_config.toolStyles.insert(tool, ToolStyle{color, sizePreset, filled});
+                }
                 m_config.save();
             });
 
@@ -421,6 +445,8 @@ void QShotDaemon::OpenSettings() {
     connect(m_settingsDialog, &SettingsDialog::configSaved, this, [this](const AppConfig &updated) {
         m_config = updated;
         updateTrayMenu();
+        const QDateTime since = QDateTime::currentDateTime().addSecs(-1);
+        QTimer::singleShot(2500, this, [this, since]() { checkShortcutGrabs(since); });
     });
     m_settingsDialog->show();
     m_settingsDialog->raise();
@@ -446,6 +472,16 @@ void QShotDaemon::OpenRecorder() {
     m_recordDialog = new RecordDialog(m_config.recorder, m_config.recordShortcut, m_config.recordPauseShortcut,
                                       m_hwInfo, m_hwProbe->isRunning());
     m_recordDialog->setAttribute(Qt::WA_DeleteOnClose, true);
+    connect(m_recordDialog, &QDialog::finished, this, [this]() {
+        // 点“取消”或关掉窗口也记住改过的设置
+        if (!m_recordDialog) {
+            return;
+        }
+        RecorderSettings s = m_recordDialog->settings();
+        s.lastRegion = m_config.recorder.lastRegion;
+        m_config.recorder = s;
+        m_config.save();
+    });
     connect(m_recordDialog, &RecordDialog::reprobeRequested, this, [this]() {
         if (!m_hwProbe->isRunning()) {
             m_hwProbe->startBenchmark();
@@ -502,6 +538,16 @@ void QShotDaemon::beginRecording(const RecorderSettings &settings, const QRect &
 }
 
 void QShotDaemon::ToggleRecording() {
+    // 防呆：快捷键连按 / 按键抖动时 1 秒内只认第一次，避免刚开始就被停止
+    if (m_lastRecordToggle.isValid() && m_lastRecordToggle.elapsed() < 1000) {
+        return;
+    }
+    m_lastRecordToggle.start();
+    if (m_regionSelector) {
+        m_regionSelector->raise();
+        m_regionSelector->activateWindow();
+        return;
+    }
     switch (m_recorder->state()) {
     case ScreenRecorder::State::Idle:
         OpenRecorder();
@@ -519,7 +565,51 @@ void QShotDaemon::ToggleRecording() {
 }
 
 void QShotDaemon::TogglePauseRecording() {
+    if (m_lastPauseToggle.isValid() && m_lastPauseToggle.elapsed() < 600) {
+        return;
+    }
+    m_lastPauseToggle.start();
     m_recorder->togglePause();
+}
+
+void QShotDaemon::checkShortcutGrabs(const QDateTime &since) {
+    const QStringList failed = AppConfig::failedShortcutGrabs(since);
+    if (failed.isEmpty() || !m_trayIcon) {
+        return;
+    }
+    QStringList names;
+    for (const QString &slug : failed) {
+        names << AppConfig::shortcutSlugName(slug);
+    }
+    m_lastVideoPath.clear();
+    m_trayIcon->showMessage(QStringLiteral("快捷键没有生效"),
+                            QStringLiteral("“%1”的快捷键被系统或其他程序占用，按下不会触发。\n请在 QShot 设置里换一个组合键。")
+                                .arg(names.join(QStringLiteral("、"))),
+                            QSystemTrayIcon::Warning, 10000);
+}
+
+bool QShotDaemon::confirmDiscard() {
+    if (!m_recorder->isActive()) {
+        return false;
+    }
+    const qint64 ms = m_recorder->elapsedMs();
+    if (m_recorder->state() == ScreenRecorder::State::Starting || ms < 3000) {
+        return true;
+    }
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("放弃录制"),
+                    QStringLiteral("确定放弃本次录制吗？\n已录制 %1 的内容会被删除，无法恢复。").arg(formatDuration(ms)),
+                    QMessageBox::NoButton);
+    QPushButton *discardBtn = box.addButton(QStringLiteral("放弃并删除"), QMessageBox::DestructiveRole);
+    QPushButton *saveBtn = box.addButton(QStringLiteral("停止并保存"), QMessageBox::AcceptRole);
+    QPushButton *backBtn = box.addButton(QStringLiteral("继续录制"), QMessageBox::RejectRole);
+    box.setDefaultButton(backBtn);
+    box.setEscapeButton(backBtn);
+    box.exec();
+    if (box.clickedButton() == saveBtn) {
+        m_recorder->stop();
+        return false;
+    }
+    return box.clickedButton() == discardBtn;
 }
 
 void QShotDaemon::StopRecording() {
@@ -536,7 +626,11 @@ void QShotDaemon::showControlBar() {
         m_controlBar->setAttribute(Qt::WA_DeleteOnClose, true);
         connect(m_controlBar, &RecordControlBar::pauseToggled, this, &QShotDaemon::TogglePauseRecording);
         connect(m_controlBar, &RecordControlBar::stopClicked, this, &QShotDaemon::StopRecording);
-        connect(m_controlBar, &RecordControlBar::discardClicked, this, [this]() { m_recorder->discard(); });
+        connect(m_controlBar, &RecordControlBar::discardClicked, this, [this]() {
+            if (confirmDiscard()) {
+                m_recorder->discard();
+            }
+        });
     }
     m_controlBar->setPaused(m_recorder->state() == ScreenRecorder::State::Paused);
     m_controlBar->show();
@@ -545,6 +639,15 @@ void QShotDaemon::showControlBar() {
 
 void QShotDaemon::onRecorderStateChanged(ScreenRecorder::State state) {
     const bool active = state == ScreenRecorder::State::Recording || state == ScreenRecorder::State::Paused;
+    if (state != ScreenRecorder::State::Starting) {
+        m_countdownDeadline = QDeadlineTimer(QDeadlineTimer::Forever);
+    }
+    if (state == ScreenRecorder::State::Idle || state == ScreenRecorder::State::Paused) {
+        m_blinkTimer->stop();
+    } else {
+        m_blinkOn = true;
+        m_blinkTimer->start();
+    }
     if (active) {
         if (m_controlBar) {
             m_controlBar->setPaused(state == ScreenRecorder::State::Paused);
@@ -569,29 +672,30 @@ void QShotDaemon::updateTrayIconForRecording() {
     if (!m_trayIcon) {
         return;
     }
-    const ScreenRecorder::State st = m_recorder->state();
-    if (st != ScreenRecorder::State::Recording && st != ScreenRecorder::State::Paused) {
+    switch (m_recorder->state()) {
+    case ScreenRecorder::State::Idle:
         m_trayIcon->setIcon(m_normalTrayIcon);
-        return;
-    }
-    QIcon icon;
-    for (int px : {16, 22, 24, 32, 48, 64}) {
-        QPixmap pm = m_normalTrayIcon.pixmap(px, px);
-        if (pm.isNull()) {
-            pm = QPixmap(px, px);
-            pm.fill(Qt::transparent);
+        break;
+    case ScreenRecorder::State::Starting: {
+        int secs = 0;
+        if (!m_countdownDeadline.isForever() && !m_countdownDeadline.hasExpired()) {
+            secs = int((m_countdownDeadline.remainingTime() + 999) / 1000);
         }
-        QPainter p(&pm);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        const qreal d = px * 0.5;
-        const QRectF dot(px - d, px - d, d, d);
-        p.setPen(QPen(Qt::white, qMax(1.0, px / 16.0)));
-        p.setBrush(st == ScreenRecorder::State::Paused ? QColor(0xF5, 0x9E, 0x0B) : QColor(0xEF, 0x44, 0x44));
-        p.drawEllipse(dot.adjusted(0.5, 0.5, -0.5, -0.5));
-        p.end();
-        icon.addPixmap(pm);
+        m_trayIcon->setIcon(recordGlyphIcon(RecordGlyph::Starting, secs));
+        m_trayIcon->setToolTip(secs > 0 ? QStringLiteral("QShot 即将开始录制（%1）").arg(secs)
+                                        : QStringLiteral("QShot 准备录制…"));
+        break;
     }
-    m_trayIcon->setIcon(icon);
+    case ScreenRecorder::State::Recording:
+        m_trayIcon->setIcon(recordGlyphIcon(m_blinkOn ? RecordGlyph::Recording : RecordGlyph::RecordingDim));
+        break;
+    case ScreenRecorder::State::Paused:
+        m_trayIcon->setIcon(recordGlyphIcon(RecordGlyph::Paused));
+        break;
+    case ScreenRecorder::State::Finalizing:
+        m_trayIcon->setIcon(recordGlyphIcon(m_blinkOn ? RecordGlyph::Saving : RecordGlyph::Starting));
+        break;
+    }
 }
 
 void QShotDaemon::Quit() {

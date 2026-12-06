@@ -7,6 +7,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QGroupBox>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPointer>
@@ -55,6 +56,7 @@ private:
     void reloadMicrophones();
     void pickColor();
     QSize estimatedCaptureSize() const;
+    QString validationError() const;
 
     RecorderSettings m_base;
     QColor m_wmColor;
@@ -74,6 +76,8 @@ private:
     QPushButton *m_reprobeBtn = nullptr;
     HardwareInfo m_hardware;
     bool m_probing = false;
+    QLabel *m_errorLabel = nullptr;
+    QPushButton *m_startBtn = nullptr;
     QCheckBox *m_countdownCheck = nullptr;
     QCheckBox *m_controlBarCheck = nullptr;
     QGroupBox *m_wmGroup = nullptr;
@@ -154,6 +158,7 @@ private:
 
     std::function<qint64()> m_elapsedFn;
     QLabel *m_dot = nullptr;
+    QLabel *m_state = nullptr;
     QLabel *m_time = nullptr;
     QPushButton *m_pauseBtn = nullptr;
     QTimer m_timer;
@@ -162,5 +167,10 @@ private:
 };
 
 QString formatDuration(qint64 ms);
+QString expandHomePath(const QString &raw);
+
+// 录屏状态图标：托盘、菜单、控制条共用，不同状态外观明显不同
+enum class RecordGlyph { Recording, RecordingDim, Paused, Starting, Saving, Pause, Resume, Stop, Discard, Hide };
+QIcon recordGlyphIcon(RecordGlyph glyph, int number = 0);
 
 } // namespace qshot

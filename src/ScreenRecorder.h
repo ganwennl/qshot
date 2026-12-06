@@ -11,6 +11,7 @@
 #include <QRect>
 #include <QSize>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantMap>
 #include <functional>
 
@@ -56,6 +57,9 @@ public:
     static QRect alignCropRect(const QRect &crop, const QSize &bounds);
     static QString sanitizeOverlayText(const QString &text);
     static QString restoreTokenPath();
+    static int watermarkMaxFontPx(const QString &text, bool withTime, int frameWidth);
+    static QString uniqueOutputPath(const QString &dir, const QDateTime &when);
+    static qint64 freeBytes(const QString &path);
 
     bool start(const RecordJob &job);
     void pause();
@@ -80,6 +84,7 @@ signals:
 
 private slots:
     void onPortalSessionClosed(const QVariantMap &details);
+    void checkDiskSpace();
 
 private:
     void setState(State s);
@@ -116,6 +121,7 @@ private:
     int m_segmentCounter = 0;
     EncodePlan m_plan;
     QElapsedTimer m_segmentWallTimer;
+    QTimer *m_diskTimer = nullptr;
     bool m_finalizeAfterSegment = false;
     bool m_discarding = false;
     QString m_pendingError;

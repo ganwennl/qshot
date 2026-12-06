@@ -2,6 +2,7 @@
 #include "AppConfig.h"
 #include "CaptureOverlay.h"
 #include "ScreenRecorder.h"
+#include "SettingsDialog.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -21,6 +22,87 @@ class TestQShot : public QObject {
     Q_OBJECT
 
 private slots:
+    void initTestCase() {
+        // 测试不能改动真实的 ~/.config/qshot
+        QStandardPaths::setTestModeEnabled(true);
+        QFile::remove(AppConfig::configFilePath());
+    }
+
+    void testRememberSettings() {
+        AppConfig cfg;
+        cfg.toolStyles.insert(int(ToolType::Text), ToolStyle{QColor(10, 200, 30), 2, false});
+        cfg.toolStyles.insert(int(ToolType::Rectangle), ToolStyle{QColor(0, 0, 255), 0, true});
+        cfg.recorder.watermarkEnabled = true;
+        cfg.recorder.watermarkText = QStringLiteral("测试水印");
+        cfg.recorder.watermarkFontSize = 40;
+        cfg.recorder.micVolume = 180;
+        cfg.recorder.noiseSuppression = 3;
+        QVERIFY(cfg.save());
+        const AppConfig back = AppConfig::load();
+        QCOMPARE(back.toolStyles.size(), 2);
+        QCOMPARE(back.toolStyles.value(int(ToolType::Text)).color, QColor(10, 200, 30));
+        QCOMPARE(back.toolStyles.value(int(ToolType::Text)).sizePreset, 2);
+        QCOMPARE(back.toolStyles.value(int(ToolType::Rectangle)).filled, true);
+        QCOMPARE(back.recorder.watermarkText, QStringLiteral("测试水印"));
+        QCOMPARE(back.recorder.watermarkFontSize, 40);
+        QCOMPARE(back.recorder.micVolume, 180);
+        QCOMPARE(back.recorder.noiseSuppression, 3);
+        QFile::remove(AppConfig::configFilePath());
+    }
+
+    void testRecorderFoolproof() {
+        QTemporaryDir dir;
+        const QDateTime when(QDate(2026, 12, 6), QTime(9, 30, 15));
+        const QString first = ScreenRecorder::uniqueOutputPath(dir.path(), when);
+        QVERIFY(first.endsWith(QStringLiteral("QShot_录屏_20261206_093015.mp4")));
+        QFile f(first);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        const QString second = ScreenRecorder::uniqueOutputPath(dir.path(), when);
+        QVERIFY(second != first);
+        QVERIFY(!QFile::exists(second));
+
+        // 水印过长时字号要缩小，保证一行放得下
+        const int big = ScreenRecorder::watermarkMaxFontPx(QStringLiteral("短"), false, 1920);
+        const int small = ScreenRecorder::watermarkMaxFontPx(QString(60, QChar(0x6C34)), true, 1920);
+        QVERIFY(big >= 200);
+        QVERIFY(small < 40);
+        QVERIFY(small * 60 <= 1920);
+
+        QVERIFY(ScreenRecorder::freeBytes(dir.path() + QStringLiteral("/不存在/子目录")) > 0);
+    }
+
+    void testShortcutFoolproof() {
+        using Named = QList<QPair<QString, QString>>;
+        QVERIFY(SettingsDialog::shortcutProblem(Named{{QStringLiteral("a"), QStringLiteral("Ctrl+Alt+A")},
+                                                      {QStringLiteral("b"), QStringLiteral("Ctrl+Alt+R")},
+                                                      {QStringLiteral("c"), QString()},
+                                                      {QStringLiteral("d"), QStringLiteral("F3")}})
+                    .isEmpty());
+        QVERIFY(SettingsDialog::shortcutProblem(Named{{QStringLiteral("a"), QStringLiteral("Ctrl+Alt+A")},
+                                                      {QStringLiteral("b"), QStringLiteral("Ctrl+Alt+A")}})
+                    .contains(QStringLiteral("同一个")));
+        QVERIFY(SettingsDialog::shortcutProblem(Named{{QStringLiteral("a"), QStringLiteral("A")}})
+                    .contains(QStringLiteral("误触发")));
+        QVERIFY(SettingsDialog::shortcutProblem(Named{{QStringLiteral("a"), QStringLiteral("Shift+A")}})
+                    .contains(QStringLiteral("误触发")));
+
+        const QString listing = QStringLiteral(
+            "org.gnome.desktop.wm.keybindings close ['<Alt>F4']\n"
+            "org.gnome.desktop.wm.keybindings always-on-top @as []\n"
+            "org.gnome.settings-daemon.plugins.media-keys terminal ['<Primary><Alt>t']\n"
+            "org.gnome.settings-daemon.plugins.media-keys screenshot ['Print']\n"
+            "org.gnome.settings-daemon.plugins.media-keys custom-keybindings ['/org/x/']\n"
+            "自定义快捷键 'Foo' '<Control><Alt>r'\n");
+        const auto system = AppConfig::parseSystemShortcuts(listing);
+        QCOMPARE(AppConfig::shortcutConflicts(QStringLiteral("Alt+F4"), system),
+                 QStringList{QStringLiteral("org.gnome.desktop.wm.keybindings close")});
+        QCOMPARE(AppConfig::shortcutConflicts(QStringLiteral("Ctrl+Alt+T"), system).size(), 1);
+        QCOMPARE(AppConfig::shortcutConflicts(QStringLiteral("Ctrl+Alt+R"), system).size(), 1);
+        QVERIFY(AppConfig::shortcutConflicts(QStringLiteral("Ctrl+Alt+A"), system).isEmpty());
+        QVERIFY(AppConfig::shortcutConflicts(QString(), system).isEmpty());
+    }
+
     void testShortcutConversion() {
         QCOMPARE(AppConfig::qtShortcutToGnome(QStringLiteral("Ctrl+Alt+A")),
                  QStringLiteral("<Control><Alt>a"));
