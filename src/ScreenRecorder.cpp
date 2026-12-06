@@ -17,6 +17,7 @@
 #include <QTimer>
 #include <QtMath>
 
+#include <algorithm>
 #include <csignal>
 #include <fcntl.h>
 
@@ -104,6 +105,9 @@ ScreenRecorder::~ScreenRecorder() {
         }
     }
     closePortalSession();
+    if (m_state != State::Idle) {
+        cleanupTemp();
+    }
 }
 
 QString ScreenRecorder::restoreTokenPath() {
@@ -161,11 +165,18 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
           << QStringLiteral("right=%1").arg(req.sourceSize.width() - outSize.width())
           << QStringLiteral("bottom=%1").arg(req.sourceSize.height() - outSize.height());
     }
+    const QSize planned = req.plan.outputSize;
+    if (!planned.isEmpty() && planned != outSize) {
+        a << QStringLiteral("!") << QStringLiteral("videoscale") << QStringLiteral("method=bilinear")
+          << QStringLiteral("!") << QStringLiteral("video/x-raw,width=%1,height=%2,pixel-aspect-ratio=1/1")
+                                        .arg(planned.width()).arg(planned.height());
+        outSize = planned;
+    }
     if (outputSize) {
         *outputSize = outSize;
     }
 
-    const int fps = qBound(5, s.fps, 60);
+    const int fps = qBound(5, req.plan.outputSize.isEmpty() ? s.fps : req.plan.fps, 60);
     a << QStringLiteral("!") << QStringLiteral("videorate")
       << QStringLiteral("!") << QStringLiteral("video/x-raw,framerate=%1/1").arg(fps);
 
@@ -214,17 +225,41 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
 
     const int threads = qBound(2, QThread::idealThreadCount() / 2, 8);
     const int quantizer = s.quality <= 0 ? 28 : (s.quality == 1 ? 23 : 18);
-    const bool large = qint64(outSize.width()) * outSize.height() > 2500000;
-    a << QStringLiteral("!") << QStringLiteral("videoconvert") << QStringLiteral("n-threads=%1").arg(threads)
-      << QStringLiteral("!") << QStringLiteral("video/x-raw,format=I420")
-      << QStringLiteral("!") << QStringLiteral("x264enc")
-      << QStringLiteral("speed-preset=%1").arg(large ? QStringLiteral("superfast") : QStringLiteral("veryfast"))
-      << QStringLiteral("pass=qual")
-      << QStringLiteral("quantizer=%1").arg(quantizer)
-      << QStringLiteral("key-int-max=%1").arg(fps * 2)
-      << QStringLiteral("threads=0")
-      << QStringLiteral("!") << QStringLiteral("video/x-h264,profile=high")
-      << QStringLiteral("!") << QStringLiteral("queue")
+    const EncoderKind enc = req.plan.outputSize.isEmpty() ? EncoderKind::X264 : req.plan.encoder;
+    a << QStringLiteral("!") << QStringLiteral("videoconvert") << QStringLiteral("n-threads=%1").arg(threads);
+    if (enc == EncoderKind::Nvenc) {
+        // NVENC 直接吃 BGRx，颜色转换在显卡里做
+        a << QStringLiteral("!") << QStringLiteral("nvh264enc")
+          << QStringLiteral("preset=p4") << QStringLiteral("tune=high-quality")
+          << QStringLiteral("rc-mode=vbr") << QStringLiteral("const-quality=%1").arg(quantizer)
+          << QStringLiteral("gop-size=%1").arg(fps * 2)
+          << QStringLiteral("!") << QStringLiteral("video/x-h264,profile=high")
+          << QStringLiteral("!") << QStringLiteral("h264parse");
+    } else if (enc == EncoderKind::Vaapi) {
+        a << QStringLiteral("!") << QStringLiteral("vapostproc")
+          << QStringLiteral("!") << QStringLiteral("video/x-raw(memory:VAMemory),format=NV12")
+          << QStringLiteral("!") << QStringLiteral("vah264enc")
+          << QStringLiteral("rate-control=cqp")
+          << QStringLiteral("qpi=%1").arg(quantizer) << QStringLiteral("qpp=%1").arg(quantizer)
+          << QStringLiteral("qpb=%1").arg(quantizer)
+          << QStringLiteral("key-int-max=%1").arg(fps * 2)
+          << QStringLiteral("!") << QStringLiteral("h264parse");
+    } else {
+        QString preset = req.plan.x264Preset;
+        if (req.plan.outputSize.isEmpty() || preset.isEmpty()) {
+            const bool large = qint64(outSize.width()) * outSize.height() > 2500000;
+            preset = large ? QStringLiteral("superfast") : QStringLiteral("veryfast");
+        }
+        a << QStringLiteral("!") << QStringLiteral("video/x-raw,format=I420")
+          << QStringLiteral("!") << QStringLiteral("x264enc")
+          << QStringLiteral("speed-preset=%1").arg(preset)
+          << QStringLiteral("pass=qual")
+          << QStringLiteral("quantizer=%1").arg(quantizer)
+          << QStringLiteral("key-int-max=%1").arg(fps * 2)
+          << QStringLiteral("threads=0")
+          << QStringLiteral("!") << QStringLiteral("video/x-h264,profile=high");
+    }
+    a << QStringLiteral("!") << QStringLiteral("queue")
       << QStringLiteral("!") << QStringLiteral("mux.");
 
     auto audioChain = [](const QStringList &src) {
@@ -240,22 +275,40 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
         QStringLiteral("!"), QStringLiteral("mux.")};
 
     QList<QStringList> audioSources;
-    if (!req.audioOverride.isEmpty()) {
-        audioSources.append(req.audioOverride);
-    } else {
-        const QStringList pulseBase = {QStringLiteral("pulsesrc"), QStringLiteral("client-name=QShot")};
-        if (s.audioMode == RecorderSettings::AudioSystem || s.audioMode == RecorderSettings::AudioBoth) {
-            audioSources.append(pulseBase + QStringList{QStringLiteral("device=@DEFAULT_MONITOR@")});
+    const QStringList pulseBase = {QStringLiteral("pulsesrc"), QStringLiteral("client-name=QShot")};
+    const bool wantSystem = s.audioMode == RecorderSettings::AudioSystem || s.audioMode == RecorderSettings::AudioBoth;
+    const bool wantMic = s.audioMode == RecorderSettings::AudioMic || s.audioMode == RecorderSettings::AudioBoth;
+    if (wantSystem) {
+        audioSources.append(audioChain(!req.systemAudioOverride.isEmpty()
+                                           ? req.systemAudioOverride
+                                           : pulseBase + QStringList{QStringLiteral("device=@DEFAULT_MONITOR@")}));
+    }
+    if (wantMic) {
+        QStringList mic = !req.micOverride.isEmpty() ? req.micOverride : pulseBase;
+        if (req.micOverride.isEmpty() && !s.micDevice.isEmpty()) {
+            mic << QStringLiteral("device=\"%1\"").arg(sanitizeOverlayText(s.micDevice));
         }
-        if (s.audioMode == RecorderSettings::AudioMic || s.audioMode == RecorderSettings::AudioBoth) {
-            audioSources.append(pulseBase);
+        mic << QStringLiteral("!") << QStringLiteral("audioconvert")
+            << QStringLiteral("!") << QStringLiteral("audioresample")
+            << QStringLiteral("!") << QStringLiteral("audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=1");
+        if (s.noiseSuppression > 0 && req.webrtcDsp) {
+            static const char *levels[] = {"moderate", "moderate", "high", "very-high"};
+            mic << QStringLiteral("!") << QStringLiteral("webrtcdsp")
+                << QStringLiteral("echo-cancel=false") << QStringLiteral("gain-control=false")
+                << QStringLiteral("high-pass-filter=true") << QStringLiteral("noise-suppression=true")
+                << QStringLiteral("noise-suppression-level=%1").arg(QLatin1String(levels[qBound(0, s.noiseSuppression, 3)]));
         }
+        if (s.micVolume != 100) {
+            mic << QStringLiteral("!") << QStringLiteral("volume")
+                << QStringLiteral("volume=%1").arg(qBound(50, s.micVolume, 300) / 100.0, 0, 'f', 2);
+        }
+        audioSources.append(audioChain(mic));
     }
     if (audioSources.size() == 1) {
-        a << audioChain(audioSources.first()) << aacTail;
+        a << audioSources.first() << aacTail;
     } else if (audioSources.size() > 1) {
         for (const QStringList &src : audioSources) {
-            a << audioChain(src) << QStringLiteral("!") << QStringLiteral("queue")
+            a << src << QStringLiteral("!") << QStringLiteral("queue")
               << QStringLiteral("!") << QStringLiteral("amix.");
         }
         a << QStringLiteral("audiomixer") << QStringLiteral("name=amix")
@@ -289,6 +342,14 @@ bool ScreenRecorder::start(const RecordJob &job) {
         return false;
     }
     m_job = job;
+    m_plan = EncodePlan();
+    {
+        QString audioError;
+        if (!prepareAudio(&audioError)) {
+            emit failed(audioError);
+            return true;
+        }
+    }
     m_segments.clear();
     m_segmentLog.clear();
     m_pendingError.clear();
@@ -323,6 +384,7 @@ bool ScreenRecorder::start(const RecordJob &job) {
         m_sourceSize = m_job.testVideoSize;
         m_streamLogical = QRect(QPoint(0, 0), m_job.testVideoSize);
         m_cropPhysical = m_job.regionLogical;
+        preparePlan();
         QTimer::singleShot(0, this, &ScreenRecorder::startSegment);
         return true;
     }
@@ -490,6 +552,8 @@ void ScreenRecorder::onStarted(uint code, const QVariantMap &results) {
         }
     }
 
+    preparePlan();
+
     if (m_job.settings.countdown) {
         emit countdownStarted(kCountdownMs / 1000);
         QTimer::singleShot(kCountdownMs + 150, this, [this]() {
@@ -519,6 +583,52 @@ QSize ScreenRecorder::resolveSourceSize() const {
     const qreal dpr = match ? match->devicePixelRatio() : 1.0;
     const QRect logical = m_streamLogical.isEmpty() && match ? match->geometry() : m_streamLogical;
     return QSize(qRound(logical.width() * dpr), qRound(logical.height() * dpr));
+}
+
+bool ScreenRecorder::prepareAudio(QString *error) {
+    RecorderSettings &s = m_job.settings;
+    const bool wantMic = s.audioMode == RecorderSettings::AudioMic || s.audioMode == RecorderSettings::AudioBoth;
+    if (!wantMic || !m_job.testMicSource.isEmpty() || !m_job.testVideoSource.isEmpty()) {
+        return true;
+    }
+    const QList<MicDevice> mics = HardwareProbe::listMicrophones();
+    if (mics.isEmpty()) {
+        if (s.audioMode == RecorderSettings::AudioMic) {
+            *error = QStringLiteral("没有检测到麦克风。请插入麦克风，或在录屏面板把“声音”改成不录麦克风。");
+            return false;
+        }
+        s.audioMode = RecorderSettings::AudioSystem;
+        emit notice(QStringLiteral("没有检测到麦克风，本次只录电脑声音。"));
+        return true;
+    }
+    if (!s.micDevice.isEmpty()) {
+        const bool present = std::any_of(mics.begin(), mics.end(),
+                                         [&](const MicDevice &d) { return d.name == s.micDevice; });
+        if (!present) {
+            s.micDevice.clear();
+            emit notice(QStringLiteral("所选麦克风未连接，已改用系统默认麦克风。"));
+        }
+    }
+    return true;
+}
+
+void ScreenRecorder::preparePlan() {
+    QSize capture = m_sourceSize;
+    if (!m_cropPhysical.isEmpty()) {
+        const QRect aligned = alignCropRect(m_cropPhysical, m_sourceSize);
+        if (!aligned.isEmpty()) {
+            capture = aligned.size();
+        }
+    }
+    if (m_job.hardware.encoders.isEmpty()) {
+        m_plan = EncodePlan(); // 没有检测结果：按采集尺寸用 x264
+        return;
+    }
+    m_plan = HardwareProbe::plan(m_job.hardware, capture, m_job.settings.fps,
+                                 EncoderKind(m_job.settings.encoder));
+    if (m_plan.reduced) {
+        emit notice(m_plan.summary);
+    }
 }
 
 void ScreenRecorder::startSegment() {
@@ -554,9 +664,12 @@ void ScreenRecorder::startSegment() {
     req.sourceSize = m_sourceSize;
     req.cropPhysical = m_cropPhysical;
     req.settings = m_job.settings;
-    req.audioOverride = m_job.testAudioSource;
+    req.plan = m_plan;
+    req.webrtcDsp = m_job.hardware.encoders.isEmpty() || m_job.hardware.webrtcDsp;
+    req.systemAudioOverride = m_job.testAudioSource;
+    req.micOverride = m_job.testMicSource;
     req.segmentPath = QDir(m_tempDir).filePath(QStringLiteral("seg-%1.mkv").arg(++m_segmentCounter, 4, 10, QLatin1Char('0')));
-    if (!m_job.testVideoSource.isEmpty() && m_job.testAudioSource.isEmpty()) {
+    if (!m_job.testVideoSource.isEmpty() && m_job.testAudioSource.isEmpty() && m_job.testMicSource.isEmpty()) {
         req.settings.audioMode = RecorderSettings::AudioNone;
     }
     const QStringList args = QStringList{QStringLiteral("-e")} + buildPipelineArgs(req);
@@ -592,6 +705,7 @@ void ScreenRecorder::startSegment() {
         return;
     }
     m_runTimer.start();
+    m_segmentWallTimer.start();
     setState(State::Recording);
 }
 
@@ -617,7 +731,8 @@ void ScreenRecorder::onSegmentFinished(QProcess *proc, int exitCode, QProcess::E
     m_segmentLog.append(proc->readAll());
     const QString segPath = proc->property("segmentPath").toString();
     const bool requested = proc->property("stopRequested").toBool();
-    if (proc == m_segmentProc) {
+    const bool isCurrent = proc == m_segmentProc;
+    if (isCurrent) {
         m_segmentProc = nullptr;
         m_segmentFd = QDBusUnixFileDescriptor();
     }
@@ -629,7 +744,30 @@ void ScreenRecorder::onSegmentFinished(QProcess *proc, int exitCode, QProcess::E
         m_segments.append(segPath);
     }
 
-    if (!requested && m_state == State::Recording && proc == m_segmentProc) {
+    if (!requested && m_state == State::Recording && isCurrent && !usable &&
+        m_segments.isEmpty() && m_plan.encoder != EncoderKind::X264 &&
+        m_segmentWallTimer.isValid() && m_segmentWallTimer.elapsed() < 8000) {
+        // 硬件编码器起不来（驱动/会话数限制等）：自动改用 CPU 编码重来
+        const QString failedEncoder = HardwareProbe::encoderLabel(m_plan.encoder);
+        QSize capture = m_plan.outputSize;
+        if (!m_cropPhysical.isEmpty()) {
+            const QRect aligned = alignCropRect(m_cropPhysical, m_sourceSize);
+            capture = aligned.isEmpty() ? m_sourceSize : aligned.size();
+        } else {
+            capture = m_sourceSize;
+        }
+        HardwareInfo cpuOnly = m_job.hardware;
+        m_plan = HardwareProbe::plan(cpuOnly, capture, m_job.settings.fps, EncoderKind::X264);
+        m_accumulatedMs = 0;
+        m_runTimer.invalidate();
+        qWarning("QShot: hardware encoder failed: %s", qPrintable(lastLogLines(m_segmentLog, 3)));
+        emit notice(QStringLiteral("%1启动失败，已自动改用 CPU 编码继续录制。").arg(failedEncoder));
+        setState(State::Starting);
+        QTimer::singleShot(0, this, &ScreenRecorder::startSegment);
+        return;
+    }
+
+    if (!requested && m_state == State::Recording && isCurrent) {
         // 录制进程意外退出：保存已录内容并报告原因
         if (m_runTimer.isValid()) {
             m_accumulatedMs += m_runTimer.elapsed();

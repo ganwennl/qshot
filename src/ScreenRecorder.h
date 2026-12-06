@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AppConfig.h"
+#include "HardwareProbe.h"
 
 #include <QDBusUnixFileDescriptor>
 #include <QElapsedTimer>
@@ -20,11 +21,13 @@ struct RecordJob {
     RecorderSettings settings;
     QRect regionLogical;     // 空 = 录整个屏幕；否则为全局逻辑坐标
     QString outputPath;      // 最终 MP4 路径
+    HardwareInfo hardware;   // 硬件检测结果，用于自动选择编码器和规格
 
     // 仅测试用：非空时跳过系统门户，直接使用给定的 GStreamer 源元件（及其画面尺寸）
     QStringList testVideoSource;
     QSize testVideoSize;
-    QStringList testAudioSource;
+    QStringList testAudioSource;  // 替代“电脑声音”
+    QStringList testMicSource;    // 替代麦克风
 };
 
 // 生成一段录制所用的 gst-launch-1.0 参数（每个元素一个 argv，值内空格无需转义）
@@ -33,7 +36,10 @@ struct PipelineRequest {
     QSize sourceSize;          // 源画面物理像素尺寸
     QRect cropPhysical;        // 空 = 不裁剪
     RecorderSettings settings;
-    QStringList audioOverride; // 非空时替代 pulsesrc（测试用）
+    EncodePlan plan;           // outputSize 为空时按采集尺寸、x264 编码
+    bool webrtcDsp = true;     // 有降噪元件
+    QStringList systemAudioOverride; // 非空时替代电脑声音 pulsesrc（测试用）
+    QStringList micOverride;         // 非空时替代麦克风 pulsesrc（测试用）
     QString segmentPath;
 };
 
@@ -61,6 +67,7 @@ public:
     State state() const { return m_state; }
     bool isActive() const { return m_state != State::Idle; }
     qint64 elapsedMs() const;
+    EncodePlan plan() const { return m_plan; }
     QString outputPath() const { return m_job.outputPath; }
 
 signals:
@@ -69,6 +76,7 @@ signals:
     void failed(const QString &message);
     void cancelled();
     void countdownStarted(int seconds);
+    void notice(const QString &message);   // 非致命提示（如自动改用 CPU 编码）
 
 private slots:
     void onPortalSessionClosed(const QVariantMap &details);
@@ -90,6 +98,8 @@ private:
     void failWith(const QString &message);
     void cleanupTemp();
     QSize resolveSourceSize() const;
+    void preparePlan();
+    bool prepareAudio(QString *error);
 
     State m_state = State::Idle;
     RecordJob m_job;
@@ -104,6 +114,8 @@ private:
     QDBusUnixFileDescriptor m_segmentFd;
     QByteArray m_segmentLog;
     int m_segmentCounter = 0;
+    EncodePlan m_plan;
+    QElapsedTimer m_segmentWallTimer;
     bool m_finalizeAfterSegment = false;
     bool m_discarding = false;
     QString m_pendingError;

@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 
@@ -156,6 +157,235 @@ private slots:
         }
         QVERIFY(hasVideo);
         QVERIFY(hasAudio);
+    }
+
+    static HardwareInfo fakeHardware(double nvenc, double vaapi, double x264, int threads = 16) {
+        HardwareInfo info;
+        info.cpuModel = QStringLiteral("Test CPU");
+        info.cpuThreads = threads;
+        info.benchmarked = true;
+        info.webrtcDsp = true;
+        const QList<QPair<EncoderKind, double>> encs = {
+            {EncoderKind::Nvenc, nvenc}, {EncoderKind::Vaapi, vaapi}, {EncoderKind::X264, x264}};
+        for (const auto &e : encs) {
+            EncoderBench b;
+            b.kind = e.first;
+            b.available = e.second >= 0;
+            b.working = e.second > 0;
+            b.fps1080 = qMax(0.0, e.second);
+            info.encoders << b;
+        }
+        return info;
+    }
+
+    void testEncodePlanAdaptsToHardware() {
+        const QSize uhd(3840, 2160);
+        // 有 NVENC：4K60 直接硬件编码，不降规格
+        EncodePlan p = HardwareProbe::plan(fakeHardware(400, 60, 300), uhd, 60, EncoderKind::Auto);
+        QCOMPARE(p.encoder, EncoderKind::Nvenc);
+        QCOMPARE(p.outputSize, uhd);
+        QCOMPARE(p.fps, 60);
+        QVERIFY(!p.reduced);
+
+        // 只有核显且够快：用核显
+        p = HardwareProbe::plan(fakeHardware(-1, 200, 100), QSize(1920, 1080), 30, EncoderKind::Auto);
+        QCOMPARE(p.encoder, EncoderKind::Vaapi);
+
+        // 只有一般 CPU：1080p30 选质量更好的 veryfast
+        p = HardwareProbe::plan(fakeHardware(-1, -1, 300), QSize(1920, 1080), 30, EncoderKind::Auto);
+        QCOMPARE(p.encoder, EncoderKind::X264);
+        QCOMPARE(p.x264Preset, QStringLiteral("veryfast"));
+        QVERIFY(!p.reduced);
+
+        // 弱 CPU 录 4K60：先降到 30 帧再降分辨率
+        p = HardwareProbe::plan(fakeHardware(-1, -1, 60, 4), uhd, 60, EncoderKind::Auto);
+        QCOMPARE(p.encoder, EncoderKind::X264);
+        QVERIFY(p.reduced);
+        QVERIFY(p.fps <= 30);
+        QVERIFY(p.outputSize.height() < 2160);
+        QCOMPARE(p.outputSize.width() % 2, 0);
+        QCOMPARE(p.outputSize.height() % 2, 0);
+        QVERIFY(p.summary.contains(QStringLiteral("自动降低")));
+
+        // 强制 CPU 编码
+        p = HardwareProbe::plan(fakeHardware(400, 60, 300), QSize(1920, 1080), 30, EncoderKind::X264);
+        QCOMPARE(p.encoder, EncoderKind::X264);
+
+        // 指定的编码器坏了：自动改选
+        p = HardwareProbe::plan(fakeHardware(0, -1, 300), QSize(1920, 1080), 30, EncoderKind::Nvenc);
+        QCOMPARE(p.encoder, EncoderKind::X264);
+        QVERIFY(p.summary.contains(QStringLiteral("不可用")));
+    }
+
+    void testPipelineHardwareEncoderAndMic() {
+        PipelineRequest req;
+        req.videoSource = {QStringLiteral("videotestsrc")};
+        req.sourceSize = QSize(3840, 2160);
+        req.plan.encoder = EncoderKind::Nvenc;
+        req.plan.outputSize = QSize(2560, 1440);
+        req.plan.fps = 30;
+        req.settings.audioMode = RecorderSettings::AudioMic;
+        req.settings.noiseSuppression = 3;
+        req.settings.micVolume = 150;
+        req.settings.micDevice = QStringLiteral("alsa_input.usb-mic");
+        req.segmentPath = QStringLiteral("/tmp/seg.mkv");
+        QSize out;
+        const QStringList a = ScreenRecorder::buildPipelineArgs(req, &out);
+        QCOMPARE(out, QSize(2560, 1440));
+        QVERIFY(a.contains(QStringLiteral("videoscale")));
+        QVERIFY(a.contains(QStringLiteral("video/x-raw,width=2560,height=1440,pixel-aspect-ratio=1/1")));
+        QVERIFY(a.contains(QStringLiteral("nvh264enc")));
+        QVERIFY(a.contains(QStringLiteral("h264parse")));
+        QVERIFY(!a.contains(QStringLiteral("x264enc")));
+        QVERIFY(a.contains(QStringLiteral("webrtcdsp")));
+        QVERIFY(a.contains(QStringLiteral("noise-suppression-level=very-high")));
+        QVERIFY(a.contains(QStringLiteral("echo-cancel=false")));
+        QVERIFY(a.contains(QStringLiteral("volume=1.50")));
+        QVERIFY(a.contains(QStringLiteral("device=\"alsa_input.usb-mic\"")));
+        QVERIFY(!a.contains(QStringLiteral("device=@DEFAULT_MONITOR@")));
+
+        req.settings.noiseSuppression = 0;
+        req.settings.micVolume = 100;
+        req.plan.encoder = EncoderKind::Vaapi;
+        const QStringList b = ScreenRecorder::buildPipelineArgs(req, &out);
+        QVERIFY(!b.contains(QStringLiteral("webrtcdsp")));
+        QVERIFY(!b.contains(QStringLiteral("volume")));
+        QVERIFY(b.contains(QStringLiteral("vah264enc")));
+    }
+
+    static double recordMeanVolume(int noiseLevel, const QString &path) {
+        RecordJob job;
+        job.settings.countdown = false;
+        job.settings.audioMode = RecorderSettings::AudioMic;
+        job.settings.noiseSuppression = noiseLevel;
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"), QStringLiteral("!"),
+                               QStringLiteral("video/x-raw,width=320,height=240,framerate=30/1")};
+        job.testVideoSize = QSize(320, 240);
+        // 模拟有风扇底噪的麦克风
+        job.testMicSource = {QStringLiteral("audiotestsrc"), QStringLiteral("is-live=true"),
+                             QStringLiteral("wave=pink-noise"), QStringLiteral("volume=0.2")};
+        job.outputPath = path;
+        ScreenRecorder rec;
+        QSignalSpy finishedSpy(&rec, &ScreenRecorder::finished);
+        QSignalSpy failedSpy(&rec, &ScreenRecorder::failed);
+        if (!rec.start(job)) {
+            return 999;
+        }
+        QTest::qWait(2500);
+        rec.stop();
+        QElapsedTimer wait;
+        wait.start();
+        while (finishedSpy.isEmpty() && failedSpy.isEmpty() && wait.elapsed() < 15000) {
+            QTest::qWait(50);
+        }
+        if (finishedSpy.isEmpty() && failedSpy.isEmpty()) {
+            return 999;
+        }
+        if (!failedSpy.isEmpty()) {
+            qWarning() << failedSpy.first().first().toString();
+            return 999;
+        }
+        QProcess ff;
+        ff.start(QStringLiteral("ffmpeg"), {QStringLiteral("-hide_banner"), QStringLiteral("-ss"), QStringLiteral("1"),
+                                            QStringLiteral("-i"), path, QStringLiteral("-af"), QStringLiteral("volumedetect"),
+                                            QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")});
+        ff.waitForFinished(10000);
+        const QString log = QString::fromUtf8(ff.readAllStandardError());
+        const QRegularExpression re(QStringLiteral("mean_volume: (-?[0-9.]+) dB"));
+        const auto m = re.match(log);
+        return m.hasMatch() ? m.captured(1).toDouble() : 999;
+    }
+
+    void testMicNoiseSuppressionEndToEnd() {
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()) {
+            QSKIP("需要 ffmpeg");
+        }
+        QProcess check;
+        check.start(QStringLiteral("gst-inspect-1.0"), {QStringLiteral("--exists"), QStringLiteral("webrtcdsp")});
+        check.waitForFinished(5000);
+        if (check.exitCode() != 0) {
+            QSKIP("缺少 webrtcdsp");
+        }
+        QTemporaryDir dir;
+        const double raw = recordMeanVolume(0, dir.filePath(QStringLiteral("raw.mp4")));
+        const double denoised = recordMeanVolume(3, dir.filePath(QStringLiteral("dn.mp4")));
+        qInfo() << "mic noise mean volume raw" << raw << "dB, denoised" << denoised << "dB";
+        QVERIFY(raw < 0 && raw > -60);
+        QVERIFY2(denoised < raw - 10, qPrintable(QStringLiteral("%1 vs %2").arg(denoised).arg(raw)));
+    }
+
+    void testNvencRecordingIfAvailable() {
+        QProcess check;
+        check.start(QStringLiteral("gst-inspect-1.0"), {QStringLiteral("--exists"), QStringLiteral("nvh264enc")});
+        check.waitForFinished(5000);
+        if (check.exitCode() != 0) {
+            QSKIP("没有 NVENC");
+        }
+        QTemporaryDir dir;
+        RecordJob job;
+        job.settings.countdown = false;
+        job.settings.encoder = int(EncoderKind::Nvenc);
+        job.hardware = fakeHardware(400, -1, 300);
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"), QStringLiteral("pattern=ball"),
+                               QStringLiteral("!"), QStringLiteral("video/x-raw,format=BGRx,width=1280,height=720,framerate=30/1")};
+        job.testVideoSize = QSize(1280, 720);
+        job.outputPath = dir.filePath(QStringLiteral("nv.mp4"));
+        ScreenRecorder rec;
+        QSignalSpy finishedSpy(&rec, &ScreenRecorder::finished);
+        QSignalSpy failedSpy(&rec, &ScreenRecorder::failed);
+        QVERIFY(rec.start(job));
+        QTRY_COMPARE_WITH_TIMEOUT(rec.state(), ScreenRecorder::State::Recording, 3000);
+        QCOMPARE(rec.plan().encoder, EncoderKind::Nvenc);
+        QTest::qWait(1500);
+        rec.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() == 1 || failedSpy.count() > 0, 15000);
+        QVERIFY2(failedSpy.isEmpty(), failedSpy.isEmpty() ? "" : qPrintable(failedSpy.first().first().toString()));
+        QVERIFY(QFileInfo(job.outputPath).size() > 1000);
+    }
+
+    void testHardwareEncoderFailureFallsBackToCpu() {
+        // 屏蔽 CUDA 设备模拟显卡驱动故障：NVENC 管线启动即失败，应自动改用 CPU 编码继续录
+        QProcess check;
+        check.start(QStringLiteral("gst-inspect-1.0"), {QStringLiteral("--exists"), QStringLiteral("nvh264enc")});
+        check.waitForFinished(5000);
+        if (check.exitCode() != 0) {
+            QSKIP("没有 nvh264enc");
+        }
+        const QByteArray oldCuda = qgetenv("CUDA_VISIBLE_DEVICES");
+        const bool hadCuda = qEnvironmentVariableIsSet("CUDA_VISIBLE_DEVICES");
+        qputenv("CUDA_VISIBLE_DEVICES", "-1");
+        auto restore = qScopeGuard([&]() {
+            if (hadCuda) {
+                qputenv("CUDA_VISIBLE_DEVICES", oldCuda);
+            } else {
+                qunsetenv("CUDA_VISIBLE_DEVICES");
+            }
+        });
+
+        QTemporaryDir dir;
+        RecordJob job;
+        job.settings.countdown = false;
+        job.settings.encoder = int(EncoderKind::Nvenc);
+        job.hardware = fakeHardware(400, -1, 300);
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"),
+                               QStringLiteral("!"), QStringLiteral("video/x-raw,format=BGRx,width=640,height=360,framerate=30/1")};
+        job.testVideoSize = QSize(640, 360);
+        job.outputPath = dir.filePath(QStringLiteral("fallback.mp4"));
+        ScreenRecorder rec;
+        QSignalSpy finishedSpy(&rec, &ScreenRecorder::finished);
+        QSignalSpy failedSpy(&rec, &ScreenRecorder::failed);
+        QSignalSpy noticeSpy(&rec, &ScreenRecorder::notice);
+        QVERIFY(rec.start(job));
+        QCOMPARE(rec.plan().encoder, EncoderKind::Nvenc);
+        QTRY_VERIFY_WITH_TIMEOUT(rec.plan().encoder == EncoderKind::X264, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(rec.state(), ScreenRecorder::State::Recording, 3000);
+        QTest::qWait(1500);
+        rec.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() == 1 || failedSpy.count() > 0, 15000);
+        QVERIFY2(failedSpy.isEmpty(), failedSpy.isEmpty() ? "" : qPrintable(failedSpy.first().first().toString()));
+        QVERIFY(!noticeSpy.isEmpty());
+        qInfo() << "fallback notice:" << noticeSpy.first().first().toString();
+        QVERIFY(QFileInfo(job.outputPath).size() > 1000);
     }
 
     void testRecorderDiscard() {

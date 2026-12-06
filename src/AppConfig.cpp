@@ -137,6 +137,10 @@ AppConfig AppConfig::load() {
     }
     if (obj.contains(QStringLiteral("recordPauseShortcut"))) {
         cfg.recordPauseShortcut = obj.value(QStringLiteral("recordPauseShortcut")).toString().trimmed();
+        // 旧默认值 Ctrl+Alt+Space 在 GNOME 上无法注册，迁移到新默认值
+        if (cfg.recordPauseShortcut == QLatin1String("Ctrl+Alt+Space")) {
+            cfg.recordPauseShortcut = QStringLiteral("Ctrl+Alt+E");
+        }
     }
 
     const QJsonObject rec = obj.value(QStringLiteral("recorder")).toObject();
@@ -149,6 +153,10 @@ AppConfig AppConfig::load() {
     r.fps = (fps == 15 || fps == 24 || fps == 30 || fps == 60) ? fps : 30;
     r.quality = qBound(0, rec.value(QStringLiteral("quality")).toInt(r.quality), 2);
     r.audioMode = qBound(0, rec.value(QStringLiteral("audioMode")).toInt(r.audioMode), 3);
+    r.micDevice = rec.value(QStringLiteral("micDevice")).toString();
+    r.noiseSuppression = qBound(0, rec.value(QStringLiteral("noiseSuppression")).toInt(r.noiseSuppression), 3);
+    r.micVolume = qBound(50, rec.value(QStringLiteral("micVolume")).toInt(r.micVolume), 300);
+    r.encoder = qBound(0, rec.value(QStringLiteral("encoder")).toInt(r.encoder), 3);
     r.countdown = rec.value(QStringLiteral("countdown")).toBool(r.countdown);
     r.showControlBar = rec.value(QStringLiteral("showControlBar")).toBool(r.showControlBar);
     const QString videoDir = rec.value(QStringLiteral("videoDirectory")).toString().trimmed();
@@ -195,6 +203,10 @@ bool AppConfig::save() const {
     rec.insert(QStringLiteral("fps"), r.fps);
     rec.insert(QStringLiteral("quality"), r.quality);
     rec.insert(QStringLiteral("audioMode"), r.audioMode);
+    rec.insert(QStringLiteral("micDevice"), r.micDevice);
+    rec.insert(QStringLiteral("noiseSuppression"), r.noiseSuppression);
+    rec.insert(QStringLiteral("micVolume"), r.micVolume);
+    rec.insert(QStringLiteral("encoder"), r.encoder);
     rec.insert(QStringLiteral("countdown"), r.countdown);
     rec.insert(QStringLiteral("showControlBar"), r.showControlBar);
     rec.insert(QStringLiteral("videoDirectory"),

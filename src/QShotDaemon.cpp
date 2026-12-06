@@ -17,6 +17,7 @@
 #include <QScreen>
 #include <QStandardPaths>
 #include <QSvgRenderer>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
@@ -69,6 +70,44 @@ QShotDaemon::QShotDaemon(QObject *parent)
             m_trayIcon->showMessage(QStringLiteral("录屏出错"), msg, QSystemTrayIcon::Warning, 8000);
         }
     });
+    connect(m_recorder, &ScreenRecorder::notice, this, [this](const QString &msg) {
+        if (m_trayIcon) {
+            m_trayIcon->showMessage(QStringLiteral("录屏提示"), msg, QSystemTrayIcon::Information, 6000);
+        }
+    });
+
+    // 硬件检测：先读缓存（后台线程），没测过速就在空闲时测一次
+    m_hwProbe = new HardwareProbe(this);
+    connect(m_hwProbe, &HardwareProbe::finished, this, [this](const HardwareInfo &info) {
+        m_hwInfo = info;
+        if (m_recordDialog) {
+            m_recordDialog->setHardwareInfo(info, false);
+        }
+    });
+    {
+        QThread *loader = QThread::create([this]() {
+            const HardwareInfo info = HardwareProbe::loadCached();
+            QMetaObject::invokeMethod(this, [this, info]() {
+                if (m_hwInfo.benchmarked) {
+                    return;
+                }
+                m_hwInfo = info;
+                if (m_recordDialog) {
+                    m_recordDialog->setHardwareInfo(info, m_hwProbe->isRunning());
+                }
+                if (!info.benchmarked) {
+                    QTimer::singleShot(90000, this, [this]() {
+                        if (!m_hwInfo.benchmarked && !m_recorder->isActive()) {
+                            m_hwProbe->startBenchmark();
+                        }
+                    });
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(loader, &QThread::finished, loader, &QObject::deleteLater);
+        loader->start(QThread::LowPriority);
+    }
+
     m_trayTooltipTimer = new QTimer(this);
     m_trayTooltipTimer->setInterval(1000);
     connect(m_trayTooltipTimer, &QTimer::timeout, this, [this]() {
@@ -398,8 +437,23 @@ void QShotDaemon::OpenRecorder() {
         m_recordDialog->activateWindow();
         return;
     }
-    m_recordDialog = new RecordDialog(m_config.recorder, m_config.recordShortcut, m_config.recordPauseShortcut);
+    if (m_hwInfo.encoders.isEmpty()) {
+        m_hwInfo = HardwareProbe::detectBasic();
+    }
+    if (!m_hwInfo.benchmarked && !m_hwProbe->isRunning()) {
+        m_hwProbe->startBenchmark();
+    }
+    m_recordDialog = new RecordDialog(m_config.recorder, m_config.recordShortcut, m_config.recordPauseShortcut,
+                                      m_hwInfo, m_hwProbe->isRunning());
     m_recordDialog->setAttribute(Qt::WA_DeleteOnClose, true);
+    connect(m_recordDialog, &RecordDialog::reprobeRequested, this, [this]() {
+        if (!m_hwProbe->isRunning()) {
+            m_hwProbe->startBenchmark();
+        }
+        if (m_recordDialog) {
+            m_recordDialog->setHardwareInfo(m_hwInfo, true);
+        }
+    });
     connect(m_recordDialog, &RecordDialog::startRequested, this, [this](const RecorderSettings &s) {
         m_config.recorder = s;
         m_config.save();
@@ -435,6 +489,10 @@ void QShotDaemon::beginRecording(const RecorderSettings &settings, const QRect &
     RecordJob job;
     job.settings = settings;
     job.regionLogical = regionGlobal;
+    if (m_hwInfo.encoders.isEmpty()) {
+        m_hwInfo = HardwareProbe::loadCached();
+    }
+    job.hardware = m_hwInfo;
     if (!m_recorder->start(job)) {
         if (m_trayIcon) {
             m_trayIcon->showMessage(QStringLiteral("录屏"), QStringLiteral("已有录制在进行中"),

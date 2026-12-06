@@ -1,4 +1,5 @@
 #include "AppConfig.h"
+#include "HardwareProbe.h"
 #include "QShotDaemon.h"
 
 #include <QApplication>
@@ -14,6 +15,7 @@
 #include <QPainter>
 #include <QProcess>
 #include <QSvgRenderer>
+#include <QTextStream>
 #include <QTimer>
 
 namespace {
@@ -104,6 +106,10 @@ int main(int argc, char *argv[]) {
         QStringLiteral("生成多尺寸 PNG 应用图标至指定 hicolor 目录"),
         QStringLiteral("dir"));
 
+    QCommandLineOption probeOpt(
+        QStringLiteral("probe-hardware"),
+        QStringLiteral("检测 CPU/显卡与录屏编码速度，打印各分辨率的自动录制方案后退出"));
+    parser.addOption(probeOpt);
     parser.addOption(daemonOpt);
     parser.addOption(delayOpt);
     parser.addOption(outputOpt);
@@ -113,6 +119,27 @@ int main(int argc, char *argv[]) {
 
     if (parser.isSet(renderIconsOpt)) {
         return renderHicolorIcons(parser.value(renderIconsOpt)) ? 0 : 1;
+    }
+
+    if (parser.isSet(probeOpt)) {
+        const qshot::HardwareInfo info = qshot::HardwareProbe::runBenchmark();
+        qshot::HardwareProbe::saveCache(info);
+        QTextStream out(stdout);
+        out << info.describe() << "\n";
+        const QList<QPair<QSize, int>> specs = {
+            {QSize(1920, 1080), 30}, {QSize(1920, 1080), 60}, {QSize(2560, 1440), 60},
+            {QSize(3840, 2160), 30}, {QSize(3840, 2160), 60}};
+        for (const auto &spec : specs) {
+            const qshot::EncodePlan p = qshot::HardwareProbe::plan(info, spec.first, spec.second, qshot::EncoderKind::Auto);
+            out << QStringLiteral("%1×%2 %3 帧 → %4\n").arg(spec.first.width()).arg(spec.first.height())
+                       .arg(spec.second).arg(p.summary);
+        }
+        const qshot::EncodePlan cpu = qshot::HardwareProbe::plan(info, QSize(3840, 2160), 60, qshot::EncoderKind::X264);
+        out << QStringLiteral("强制 CPU，3840×2160 60 帧 → %1\n").arg(cpu.summary);
+        out << QStringLiteral("麦克风：%1 个；降噪组件：%2\n")
+                   .arg(qshot::HardwareProbe::listMicrophones().size())
+                   .arg(info.webrtcDsp ? QStringLiteral("可用") : QStringLiteral("缺失"));
+        return 0;
     }
 
     if (parser.isSet(syncIntegrationOpt)) {

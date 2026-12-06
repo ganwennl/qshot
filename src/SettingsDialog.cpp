@@ -75,7 +75,7 @@ SettingsDialog::SettingsDialog(const AppConfig &initialConfig, QWidget *parent)
     hotkeyForm->addRow(
         QStringLiteral("录屏 暂停/继续："),
         makeShortcutRow(m_recordPauseEdit, initialConfig.recordPauseShortcut,
-                        QStringLiteral("默认 Ctrl+Alt+Space"), QStringLiteral("Ctrl+Alt+Space")));
+                        QStringLiteral("默认 Ctrl+Alt+E"), QStringLiteral("Ctrl+Alt+E")));
 
     auto *tipLabel = new QLabel(
         QStringLiteral("提示：截图内部支持快捷键 1~9 切换矩形/椭圆/箭头/直线/画笔/荧光笔/马赛克/序号/文字，"

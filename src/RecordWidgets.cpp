@@ -14,6 +14,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QScreen>
+#include <QStandardItemModel>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -99,14 +100,23 @@ void WatermarkPreview::paintEvent(QPaintEvent *) {
 // ---------------------------------------------------------------- RecordDialog
 
 RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recordShortcut,
-                           const QString &pauseShortcut, QWidget *parent)
-    : QDialog(parent), m_base(initial), m_wmColor(initial.watermarkColor) {
+                           const QString &pauseShortcut, const HardwareInfo &hardware, bool probing,
+                           QWidget *parent)
+    : QDialog(parent), m_base(initial), m_wmColor(initial.watermarkColor), m_hardware(hardware),
+      m_probing(probing) {
     setWindowTitle(QStringLiteral("QShot 录屏"));
-    setMinimumWidth(520);
 
     auto *main = new QVBoxLayout(this);
     main->setSpacing(10);
+    auto *columns = new QHBoxLayout();
+    columns->setSpacing(12);
+    auto *leftCol = new QVBoxLayout();
+    auto *rightCol = new QVBoxLayout();
+    columns->addLayout(leftCol, 1);
+    columns->addLayout(rightCol, 1);
+    main->addLayout(columns);
 
+    // ---- 录制设置
     auto *basic = new QGroupBox(QStringLiteral("录制设置"), this);
     auto *form = new QFormLayout(basic);
 
@@ -134,15 +144,10 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     m_qualityCombo->setCurrentIndex(qBound(0, initial.quality, 2));
     form->addRow(QStringLiteral("画质："), m_qualityCombo);
 
-    m_audioCombo = new QComboBox(basic);
-    m_audioCombo->addItems({QStringLiteral("不录声音"), QStringLiteral("电脑声音"),
-                            QStringLiteral("麦克风"), QStringLiteral("电脑声音 + 麦克风")});
-    m_audioCombo->setCurrentIndex(qBound(0, initial.audioMode, 3));
-    form->addRow(QStringLiteral("声音："), m_audioCombo);
-
     m_countdownCheck = new QCheckBox(QStringLiteral("开始前倒计时 3 秒"), basic);
     m_countdownCheck->setChecked(initial.countdown);
-    m_controlBarCheck = new QCheckBox(QStringLiteral("显示录制控制条（全屏录制时控制条会被录进画面）"), basic);
+    m_controlBarCheck = new QCheckBox(QStringLiteral("显示录制控制条"), basic);
+    m_controlBarCheck->setToolTip(QStringLiteral("录整个屏幕时控制条会被录进画面，可点“隐藏”"));
     m_controlBarCheck->setChecked(initial.showControlBar);
     form->addRow(QString(), m_countdownCheck);
     form->addRow(QString(), m_controlBarCheck);
@@ -152,8 +157,13 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     dirLay->setContentsMargins(0, 0, 0, 0);
     m_dirEdit = new QLineEdit(initial.videoDirectory.isEmpty() ? RecorderSettings::defaultVideoDirectory()
                                                                : initial.videoDirectory, dirRow);
-    auto *browse = new QPushButton(QStringLiteral("浏览..."), dirRow);
+    auto *browse = new QPushButton(QStringLiteral("…"), dirRow);
+    browse->setToolTip(QStringLiteral("选择文件夹"));
+    browse->setFixedWidth(36);
     auto *openDir = new QPushButton(QStringLiteral("打开"), dirRow);
+    openDir->setFixedWidth(QFontMetrics(openDir->font()).horizontalAdvance(openDir->text()) + 24);
+    m_dirEdit->setCursorPosition(0);
+    m_dirEdit->setToolTip(m_dirEdit->text());
     dirLay->addWidget(m_dirEdit, 1);
     dirLay->addWidget(browse);
     dirLay->addWidget(openDir);
@@ -168,12 +178,63 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_dirEdit->text()));
     });
     form->addRow(QStringLiteral("保存到："), dirRow);
-    main->addWidget(basic);
+    leftCol->addWidget(basic);
 
+    // ---- 声音
+    auto *audioGroup = new QGroupBox(QStringLiteral("声音"), this);
+    auto *audioForm = new QFormLayout(audioGroup);
+    m_audioCombo = new QComboBox(audioGroup);
+    m_audioCombo->addItems({QStringLiteral("不录声音"), QStringLiteral("电脑声音"),
+                            QStringLiteral("麦克风"), QStringLiteral("电脑声音 + 麦克风")});
+    m_audioCombo->setCurrentIndex(qBound(0, initial.audioMode, 3));
+    audioForm->addRow(QStringLiteral("录制："), m_audioCombo);
+
+    auto *micRow = new QWidget(audioGroup);
+    auto *micLay = new QHBoxLayout(micRow);
+    micLay->setContentsMargins(0, 0, 0, 0);
+    m_micCombo = new QComboBox(micRow);
+    m_micCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_micCombo->setMinimumContentsLength(14);
+    m_micCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    auto *micRefresh = new QPushButton(QStringLiteral("刷新"), micRow);
+    micLay->addWidget(m_micCombo, 1);
+    micLay->addWidget(micRefresh);
+    audioForm->addRow(QStringLiteral("麦克风："), micRow);
+    connect(micRefresh, &QPushButton::clicked, this, &RecordDialog::reloadMicrophones);
+
+    m_noiseCombo = new QComboBox(audioGroup);
+    m_noiseCombo->addItems({QStringLiteral("关闭"), QStringLiteral("标准（推荐）"),
+                            QStringLiteral("强"), QStringLiteral("极强（嘈杂环境）")});
+    m_noiseCombo->setCurrentIndex(qBound(0, initial.noiseSuppression, 3));
+    m_noiseCombo->setToolTip(QStringLiteral("WebRTC 语音降噪：滤掉风扇、空调、键盘等背景噪音，只作用于麦克风"));
+    audioForm->addRow(QStringLiteral("降噪："), m_noiseCombo);
+
+    auto *volRow = new QWidget(audioGroup);
+    auto *volLay = new QHBoxLayout(volRow);
+    volLay->setContentsMargins(0, 0, 0, 0);
+    m_micVolume = new QSlider(Qt::Horizontal, volRow);
+    m_micVolume->setRange(50, 300);
+    m_micVolume->setSingleStep(10);
+    m_micVolume->setPageStep(25);
+    m_micVolume->setValue(initial.micVolume);
+    m_micVolumeLabel = new QLabel(volRow);
+    m_micVolumeLabel->setMinimumWidth(QFontMetrics(font()).horizontalAdvance(QStringLiteral("300%")) + 4);
+    volLay->addWidget(m_micVolume, 1);
+    volLay->addWidget(m_micVolumeLabel);
+    audioForm->addRow(QStringLiteral("麦克风音量："), volRow);
+
+    m_micHint = new QLabel(audioGroup);
+    m_micHint->setWordWrap(true);
+    m_micHint->setStyleSheet(QStringLiteral("color: #B45309; font-size: 12px;"));
+    audioForm->addRow(m_micHint);
+    leftCol->addWidget(audioGroup);
+    leftCol->addStretch(1);
+
+    // ---- 文字水印
     m_wmGroup = new QGroupBox(QStringLiteral("文字水印"), this);
     m_wmGroup->setCheckable(true);
     m_wmGroup->setChecked(initial.watermarkEnabled);
-    auto *wmLay = new QHBoxLayout(m_wmGroup);
+    auto *wmLay = new QVBoxLayout(m_wmGroup);
     auto *wmForm = new QFormLayout();
     m_wmText = new QLineEdit(initial.watermarkText, m_wmGroup);
     m_wmText->setPlaceholderText(QStringLiteral("例如：仅供内部学习使用"));
@@ -184,16 +245,22 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
                        QStringLiteral("右下角"), QStringLiteral("正中间")});
     m_wmPos->setCurrentIndex(qBound(0, initial.watermarkPosition, 4));
     wmForm->addRow(QStringLiteral("位置："), m_wmPos);
-    m_wmSize = new QSpinBox(m_wmGroup);
+    auto *styleRow = new QWidget(m_wmGroup);
+    auto *styleLay = new QHBoxLayout(styleRow);
+    styleLay->setContentsMargins(0, 0, 0, 0);
+    m_wmSize = new QSpinBox(styleRow);
     m_wmSize->setRange(10, 120);
     m_wmSize->setValue(initial.watermarkFontSize);
     m_wmSize->setSuffix(QStringLiteral(" 号"));
     m_wmSize->setToolTip(QStringLiteral("以 1080p 画面为基准，4K 录制时自动等比放大"));
-    wmForm->addRow(QStringLiteral("字号："), m_wmSize);
-    m_wmColorBtn = new QPushButton(m_wmGroup);
-    m_wmColorBtn->setFixedWidth(80);
+    m_wmColorBtn = new QPushButton(styleRow);
+    m_wmColorBtn->setFixedWidth(64);
+    m_wmColorBtn->setToolTip(QStringLiteral("水印颜色"));
     connect(m_wmColorBtn, &QPushButton::clicked, this, &RecordDialog::pickColor);
-    wmForm->addRow(QStringLiteral("颜色："), m_wmColorBtn);
+    styleLay->addWidget(m_wmSize, 1);
+    styleLay->addWidget(new QLabel(QStringLiteral("颜色"), styleRow));
+    styleLay->addWidget(m_wmColorBtn);
+    wmForm->addRow(QStringLiteral("字号："), styleRow);
     auto *opRow = new QWidget(m_wmGroup);
     auto *opLay = new QHBoxLayout(opRow);
     opLay->setContentsMargins(0, 0, 0, 0);
@@ -208,14 +275,43 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     m_wmTime = new QCheckBox(QStringLiteral("附加实时日期时间"), m_wmGroup);
     m_wmTime->setChecked(initial.watermarkWithTime);
     wmForm->addRow(QString(), m_wmTime);
-    wmLay->addLayout(wmForm, 1);
+    wmLay->addLayout(wmForm);
     m_preview = new WatermarkPreview(m_wmGroup);
-    wmLay->addWidget(m_preview, 1, Qt::AlignTop);
-    main->addWidget(m_wmGroup);
+    wmLay->addWidget(m_preview);
+    rightCol->addWidget(m_wmGroup);
+
+    // ---- 性能
+    auto *perfGroup = new QGroupBox(QStringLiteral("性能（自动检测硬件）"), this);
+    auto *perfForm = new QFormLayout(perfGroup);
+    auto *encRow = new QWidget(perfGroup);
+    auto *encLay = new QHBoxLayout(encRow);
+    encLay->setContentsMargins(0, 0, 0, 0);
+    m_encoderCombo = new QComboBox(encRow);
+    for (EncoderKind k : {EncoderKind::Auto, EncoderKind::Nvenc, EncoderKind::Vaapi, EncoderKind::X264}) {
+        m_encoderCombo->addItem(k == EncoderKind::Auto ? QStringLiteral("自动（推荐）") : HardwareProbe::encoderLabel(k),
+                                int(k));
+    }
+    m_encoderCombo->setCurrentIndex(qMax(0, m_encoderCombo->findData(initial.encoder)));
+    m_reprobeBtn = new QPushButton(QStringLiteral("重新检测"), encRow);
+    encLay->addWidget(m_encoderCombo, 1);
+    encLay->addWidget(m_reprobeBtn);
+    perfForm->addRow(QStringLiteral("编码方式："), encRow);
+    connect(m_reprobeBtn, &QPushButton::clicked, this, &RecordDialog::reprobeRequested);
+    m_hwLabel = new QLabel(perfGroup);
+    m_hwLabel->setWordWrap(true);
+    m_hwLabel->setStyleSheet(QStringLiteral("color: #64748B; font-size: 12px;"));
+    m_hwLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    perfForm->addRow(m_hwLabel);
+    m_planLabel = new QLabel(perfGroup);
+    m_planLabel->setWordWrap(true);
+    m_planLabel->setStyleSheet(QStringLiteral("font-size: 12px;"));
+    perfForm->addRow(QStringLiteral("本次方案："), m_planLabel);
+    rightCol->addWidget(perfGroup);
+    rightCol->addStretch(1);
 
     auto *hint = new QLabel(
-        QStringLiteral("快捷键：%1 开始/停止录制，%2 暂停/继续。录制中也可点托盘图标或控制条操作。\n"
-                       "首次录制系统会询问要录哪个屏幕，选择后会记住，之后不再询问。")
+        QStringLiteral("快捷键：%1 开始/停止录制，%2 暂停/继续。录制中也可点托盘图标或控制条操作。"
+                       "首次录制系统会询问要录哪个屏幕，选择后会记住。")
             .arg(recordShortcut.isEmpty() ? QStringLiteral("（未设置）") : recordShortcut,
                  pauseShortcut.isEmpty() ? QStringLiteral("（未设置）") : pauseShortcut),
         this);
@@ -243,7 +339,87 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     connect(m_wmSize, &QSpinBox::valueChanged, this, refresh);
     connect(m_wmOpacity, &QSlider::valueChanged, this, refresh);
     connect(m_wmTime, &QCheckBox::toggled, this, refresh);
+    connect(m_micVolume, &QSlider::valueChanged, this, refresh);
+    connect(m_audioCombo, &QComboBox::currentIndexChanged, this, refresh);
+    auto plan = [this]() { refreshPlan(); };
+    connect(m_fpsCombo, &QComboBox::currentIndexChanged, this, plan);
+    connect(m_encoderCombo, &QComboBox::currentIndexChanged, this, plan);
+    connect(m_fullRadio, &QRadioButton::toggled, this, plan);
+
+    reloadMicrophones();
     refreshPreview();
+    setHardwareInfo(hardware, probing);
+}
+
+void RecordDialog::reloadMicrophones() {
+    const QString current = m_micCombo->count() > 0 ? m_micCombo->currentData().toString() : m_base.micDevice;
+    m_micCombo->clear();
+    m_micCombo->addItem(QStringLiteral("系统默认麦克风"), QString());
+    const QList<MicDevice> mics = HardwareProbe::listMicrophones();
+    for (const MicDevice &d : mics) {
+        m_micCombo->addItem(d.description, d.name);
+    }
+    int idx = m_micCombo->findData(current);
+    if (idx < 0 && !current.isEmpty()) {
+        m_micCombo->addItem(QStringLiteral("%1（未连接）").arg(current), current);
+        idx = m_micCombo->count() - 1;
+    }
+    m_micCombo->setCurrentIndex(qMax(0, idx));
+    m_micCombo->setProperty("micCount", mics.size());
+    refreshPreview();
+}
+
+void RecordDialog::setHardwareInfo(const HardwareInfo &info, bool probing) {
+    m_hardware = info;
+    m_probing = probing;
+    for (int i = 0; i < m_encoderCombo->count(); ++i) {
+        const EncoderKind k = EncoderKind(m_encoderCombo->itemData(i).toInt());
+        if (k == EncoderKind::Auto) {
+            continue;
+        }
+        const EncoderBench *b = info.encoder(k);
+        const bool ok = b && b->available && (b->working || !info.benchmarked);
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_encoderCombo->model())) {
+            if (QStandardItem *item = model->item(i)) {
+                item->setEnabled(ok);
+            }
+        }
+    }
+    m_reprobeBtn->setEnabled(!probing);
+    m_reprobeBtn->setText(probing ? QStringLiteral("检测中...") : QStringLiteral("重新检测"));
+    QString text = info.describe();
+    if (probing) {
+        text += QStringLiteral("\n正在测试编码速度，约需 10 秒...");
+    }
+    m_hwLabel->setText(text);
+    refreshPlan();
+    refreshPreview();
+}
+
+QSize RecordDialog::estimatedCaptureSize() const {
+    QScreen *scr = QGuiApplication::primaryScreen();
+    const qreal dpr = scr ? scr->devicePixelRatio() : 1.0;
+    QRect logical = scr ? scr->geometry() : QRect(0, 0, 1920, 1080);
+    if (m_regionRadio->isChecked() && m_base.lastRegion.width() >= 16 && m_base.lastRegion.height() >= 16) {
+        logical = m_base.lastRegion;
+    }
+    return QSize(qRound(logical.width() * dpr), qRound(logical.height() * dpr));
+}
+
+void RecordDialog::refreshPlan() {
+    if (!m_planLabel) {
+        return;
+    }
+    const EncodePlan plan = HardwareProbe::plan(m_hardware, estimatedCaptureSize(),
+                                                m_fpsCombo->currentData().toInt(),
+                                                EncoderKind(m_encoderCombo->currentData().toInt()));
+    QString text = plan.summary;
+    if (m_regionRadio->isChecked()) {
+        text += QStringLiteral("\n（按上次选区估算，实际以框选大小为准）");
+    }
+    m_planLabel->setText(text);
+    m_planLabel->setStyleSheet(plan.reduced ? QStringLiteral("font-size: 12px; color: #B45309;")
+                                            : QStringLiteral("font-size: 12px; color: #15803D;"));
 }
 
 RecorderSettings RecordDialog::settings() const {
@@ -252,6 +428,10 @@ RecorderSettings RecordDialog::settings() const {
     s.fps = m_fpsCombo->currentData().toInt();
     s.quality = m_qualityCombo->currentIndex();
     s.audioMode = m_audioCombo->currentIndex();
+    s.micDevice = m_micCombo->currentData().toString();
+    s.noiseSuppression = m_noiseCombo->currentIndex();
+    s.micVolume = m_micVolume->value();
+    s.encoder = m_encoderCombo->currentData().toInt();
     s.countdown = m_countdownCheck->isChecked();
     s.showControlBar = m_controlBarCheck->isChecked();
     s.videoDirectory = m_dirEdit->text().trimmed().isEmpty() ? RecorderSettings::defaultVideoDirectory()
@@ -268,8 +448,23 @@ RecorderSettings RecordDialog::settings() const {
 
 void RecordDialog::refreshPreview() {
     m_wmOpacityLabel->setText(QStringLiteral("%1%").arg(m_wmOpacity->value()));
+    m_micVolumeLabel->setText(QStringLiteral("%1%").arg(m_micVolume->value()));
     m_wmColorBtn->setStyleSheet(QStringLiteral("QPushButton { background: %1; border: 1px solid #94A3B8; border-radius: 3px; min-height: 20px; }")
                                     .arg(m_wmColor.name()));
+    const int mode = m_audioCombo->currentIndex();
+    const bool micUsed = mode == RecorderSettings::AudioMic || mode == RecorderSettings::AudioBoth;
+    m_micCombo->setEnabled(micUsed);
+    m_noiseCombo->setEnabled(micUsed && (!m_hardware.benchmarked || m_hardware.webrtcDsp));
+    m_micVolume->setEnabled(micUsed);
+    QStringList hints;
+    if (micUsed && m_micCombo->property("micCount").toInt() == 0) {
+        hints << QStringLiteral("未检测到麦克风，插上后点“刷新”。");
+    }
+    if (micUsed && m_hardware.benchmarked && !m_hardware.webrtcDsp) {
+        hints << QStringLiteral("缺少降噪组件（gstreamer1.0-plugins-bad），降噪不可用。");
+    }
+    m_micHint->setText(hints.join(QLatin1Char('\n')));
+    m_micHint->setVisible(!hints.isEmpty());
     m_preview->setSettings(settings());
 }
 

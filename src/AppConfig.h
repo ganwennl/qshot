@@ -17,6 +17,10 @@ struct RecorderSettings {
     int fps = 30;
     int quality = 1;             // 0 标准 / 1 高清 / 2 超清
     int audioMode = AudioSystem;
+    QString micDevice;           // 空 = 系统默认麦克风
+    int noiseSuppression = 1;    // 0 关闭 / 1 标准 / 2 强 / 3 极强
+    int micVolume = 100;         // 麦克风音量百分比 50~300
+    int encoder = 0;             // EncoderKind：0 自动 / 1 NVIDIA / 2 核显 / 3 CPU
     bool countdown = true;
     bool showControlBar = true;
     QString videoDirectory;
@@ -37,7 +41,7 @@ struct AppConfig {
     QString secondaryCaptureShortcut;
     QString pinShortcut = QStringLiteral("Ctrl+Alt+P");
     QString recordShortcut = QStringLiteral("Ctrl+Alt+R");
-    QString recordPauseShortcut = QStringLiteral("Ctrl+Alt+Space");
+    QString recordPauseShortcut = QStringLiteral("Ctrl+Alt+E");
     QString saveDirectory;
     bool autoCopyOnSave = true;
     bool showMagnifier = true;

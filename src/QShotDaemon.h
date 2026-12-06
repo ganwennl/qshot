@@ -62,6 +62,8 @@ private:
     QIcon m_normalTrayIcon;
     QString m_lastVideoPath;
     QTimer *m_trayTooltipTimer = nullptr;
+    HardwareProbe *m_hwProbe = nullptr;
+    HardwareInfo m_hwInfo;
 };
 
 } // namespace qshot

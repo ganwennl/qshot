@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AppConfig.h"
+#include "HardwareProbe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -39,15 +40,21 @@ class RecordDialog : public QDialog {
     Q_OBJECT
 public:
     RecordDialog(const RecorderSettings &initial, const QString &recordShortcut,
-                 const QString &pauseShortcut, QWidget *parent = nullptr);
+                 const QString &pauseShortcut, const HardwareInfo &hardware, bool probing,
+                 QWidget *parent = nullptr);
     RecorderSettings settings() const;
+    void setHardwareInfo(const HardwareInfo &info, bool probing);
 
 signals:
     void startRequested(const qshot::RecorderSettings &settings);
+    void reprobeRequested();
 
 private:
     void refreshPreview();
+    void refreshPlan();
+    void reloadMicrophones();
     void pickColor();
+    QSize estimatedCaptureSize() const;
 
     RecorderSettings m_base;
     QColor m_wmColor;
@@ -56,6 +63,17 @@ private:
     QComboBox *m_fpsCombo = nullptr;
     QComboBox *m_qualityCombo = nullptr;
     QComboBox *m_audioCombo = nullptr;
+    QComboBox *m_micCombo = nullptr;
+    QComboBox *m_noiseCombo = nullptr;
+    QSlider *m_micVolume = nullptr;
+    QLabel *m_micVolumeLabel = nullptr;
+    QLabel *m_micHint = nullptr;
+    QComboBox *m_encoderCombo = nullptr;
+    QLabel *m_hwLabel = nullptr;
+    QLabel *m_planLabel = nullptr;
+    QPushButton *m_reprobeBtn = nullptr;
+    HardwareInfo m_hardware;
+    bool m_probing = false;
     QCheckBox *m_countdownCheck = nullptr;
     QCheckBox *m_controlBarCheck = nullptr;
     QGroupBox *m_wmGroup = nullptr;
