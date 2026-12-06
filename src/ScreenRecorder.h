@@ -39,6 +39,7 @@ struct PipelineRequest {
     RecorderSettings settings;
     EncodePlan plan;           // outputSize 为空时按采集尺寸、x264 编码
     bool webrtcDsp = true;     // 有降噪元件
+    bool losslessAudio = false; // 分段内声音存无损 FLAC，留给保存时统一响度后再编码一次 AAC
     QStringList systemAudioOverride; // 非空时替代电脑声音 pulsesrc（测试用）
     QStringList micOverride;         // 非空时替代麦克风 pulsesrc（测试用）
     QString segmentPath;
@@ -60,6 +61,14 @@ public:
     static int watermarkMaxFontPx(const QString &text, bool withTime, int frameWidth);
     static QString uniqueOutputPath(const QString &dir, const QDateTime &when);
     static qint64 freeBytes(const QString &path);
+    // 是否在保存时做响度统一（只在录了麦克风且开启“人声增强”时）
+    static bool wantsLoudnessPass(const RecorderSettings &s);
+    // 从 ffmpeg loudnorm 的输出里取实测响度（LUFS）；取不到或是静音时返回 false
+    static bool parseMeasuredLoudness(const QByteArray &ffmpegLog, double *lufs);
+    // 把实测响度拉到 YouTube 的 -14 LUFS 所需的增益（dB），限制在安全范围内
+    static double loudnessGainDb(double measuredLufs);
+    // 源头限帧：让系统最多按这个帧率送画面，避免高刷屏把多余的帧送进来再丢
+    static int sourceMaxFramerate(int targetFps);
 
     bool start(const RecordJob &job);
     void pause();
@@ -99,6 +108,8 @@ private:
     void onSegmentFinished(QProcess *proc, int exitCode, QProcess::ExitStatus status);
     void finalize();
     void runConcat();
+    void runMux(double gainDb, bool reencodeAudio);
+    QString writeSegmentList();
     void closePortalSession();
     void failWith(const QString &message);
     void cleanupTemp();

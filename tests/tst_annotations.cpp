@@ -1,6 +1,7 @@
 #include "AnnotationModel.h"
 #include "AppConfig.h"
 #include "CaptureOverlay.h"
+#include "RecordWidgets.h"
 #include "ScreenRecorder.h"
 #include "SettingsDialog.h"
 
@@ -146,6 +147,8 @@ private slots:
         req.settings.watermarkWithTime = true;
         req.settings.watermarkPosition = RecorderSettings::TopLeft;
         req.segmentPath = QStringLiteral("/tmp/a b/seg.mkv");
+        req.losslessAudio = ScreenRecorder::wantsLoudnessPass(req.settings);
+        QVERIFY(req.losslessAudio);
         QSize out;
         const QStringList args = ScreenRecorder::buildPipelineArgs(req, &out);
         QCOMPARE(out, QSize(1920, 1080));
@@ -159,6 +162,17 @@ private slots:
         QVERIFY(args.contains(QStringLiteral("audiomixer")));
         QVERIFY(args.contains(QStringLiteral("device=@DEFAULT_MONITOR@")));
         QVERIFY(args.contains(QStringLiteral("location=\"/tmp/a b/seg.mkv\"")));
+        // YouTube 上传建议：关键帧间隔半秒、2 个 B 帧；录了麦克风且开人声增强时分段存无损声音
+        QVERIFY(args.contains(QStringLiteral("key-int-max=30")));
+        QVERIFY(args.contains(QStringLiteral("bframes=2")));
+        QVERIFY(args.contains(QStringLiteral("flacenc")));
+        QVERIFY(!args.contains(QStringLiteral("avenc_aac")));
+        req.settings.voiceEnhance = false;
+        req.losslessAudio = ScreenRecorder::wantsLoudnessPass(req.settings);
+        const QStringList direct = ScreenRecorder::buildPipelineArgs(req, &out);
+        QVERIFY(direct.contains(QStringLiteral("avenc_aac")));
+        QVERIFY(direct.contains(QStringLiteral("bitrate=384000")));
+        QVERIFY(!direct.contains(QStringLiteral("flacenc")));
 
         req.settings.audioMode = RecorderSettings::AudioNone;
         req.settings.watermarkEnabled = false;
@@ -169,6 +183,106 @@ private slots:
         QVERIFY(!plain.contains(QStringLiteral("textoverlay")));
         QVERIFY(!plain.contains(QStringLiteral("clockoverlay")));
         QVERIFY(!plain.contains(QStringLiteral("avenc_aac")));
+    }
+
+    void testLoudnessAndMeterHelpers() {
+        // 只在录了麦克风且开启人声增强时做响度统一
+        RecorderSettings s;
+        s.audioMode = RecorderSettings::AudioSystem;
+        QVERIFY(!ScreenRecorder::wantsLoudnessPass(s));
+        s.audioMode = RecorderSettings::AudioBoth;
+        QVERIFY(ScreenRecorder::wantsLoudnessPass(s));
+        s.voiceEnhance = false;
+        QVERIFY(!ScreenRecorder::wantsLoudnessPass(s));
+
+        double lufs = 0;
+        QVERIFY(ScreenRecorder::parseMeasuredLoudness(
+            QByteArray("{\n\t\"input_i\" : \"-27.50\",\n\t\"input_tp\" : \"-9.1\"\n}"), &lufs));
+        QCOMPARE(lufs, -27.5);
+        QVERIFY(!ScreenRecorder::parseMeasuredLoudness(QByteArray("\"input_i\" : \"-inf\","), &lufs)); // 静音不放大
+        QVERIFY(!ScreenRecorder::parseMeasuredLoudness(QByteArray("\"input_i\" : \"-70.00\","), &lufs));
+        QVERIFY(!ScreenRecorder::parseMeasuredLoudness(QByteArray("no json here"), &lufs));
+        QCOMPARE(ScreenRecorder::loudnessGainDb(-27.5), 13.5);
+        QCOMPARE(ScreenRecorder::loudnessGainDb(-50.0), 24.0);  // 放大有上限
+        QCOMPARE(ScreenRecorder::loudnessGainDb(0.0), -12.0);   // 压低有下限
+
+        // 源头限帧留 1/3 余量
+        QCOMPARE(ScreenRecorder::sourceMaxFramerate(30), 40);
+        QCOMPARE(ScreenRecorder::sourceMaxFramerate(60), 80);
+        QCOMPARE(ScreenRecorder::sourceMaxFramerate(15), 20);
+
+        double db = 0;
+        QVERIFY(MicLevelMeter::parsePeakDb(
+            QByteArray("Got message #55 from element \"level0\" (element): level, rms=(GValueArray)< -23.01 >, "
+                       "peak=(GValueArray)< -20.000002203976269 >, decay=(GValueArray)< -20.0 >;"), &db));
+        QVERIFY(qAbs(db + 20.0) < 0.001);
+        QVERIFY(MicLevelMeter::parsePeakDb(QByteArray("peak=(GValueArray)< -inf >"), &db));
+        QCOMPARE(db, -100.0);
+        QVERIFY(!MicLevelMeter::parsePeakDb(QByteArray("state-changed"), &db));
+        QCOMPARE(MicLevelMeter::verdict(-80), 0);
+        QCOMPARE(MicLevelMeter::verdict(-30), 1);
+        QCOMPARE(MicLevelMeter::verdict(-10), 2);
+        QCOMPARE(MicLevelMeter::verdict(-0.5), 3);
+    }
+
+    // 录麦克风 + 人声增强：成品应是 YouTube 建议的格式，响度接近 -14 LUFS
+    void testVoiceEnhanceYoutubeOutput() {
+        if (QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0")).isEmpty() ||
+            QStandardPaths::findExecutable(QStringLiteral("ffprobe")).isEmpty()) {
+            QSKIP("需要 gst-launch-1.0 与 ffprobe");
+        }
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        RecordJob job;
+        job.settings.countdown = false;
+        job.settings.audioMode = RecorderSettings::AudioMic;
+        job.settings.noiseSuppression = 0;
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"), QStringLiteral("!"),
+                               QStringLiteral("video/x-raw,width=320,height=240,framerate=30/1")};
+        job.testVideoSize = QSize(320, 240);
+        // 偏小声的“说话”：-30 dBFS 左右的正弦（在放大上限 24 dB 以内）
+        job.testMicSource = {QStringLiteral("audiotestsrc"), QStringLiteral("is-live=true"),
+                             QStringLiteral("freq=440"), QStringLiteral("volume=0.03")};
+        job.outputPath = dir.filePath(QStringLiteral("voice.mp4"));
+        ScreenRecorder rec;
+        QSignalSpy finishedSpy(&rec, &ScreenRecorder::finished);
+        QSignalSpy failedSpy(&rec, &ScreenRecorder::failed);
+        QVERIFY(rec.start(job));
+        QTRY_COMPARE_WITH_TIMEOUT(rec.state(), ScreenRecorder::State::Recording, 3000);
+        QTest::qWait(1500);
+        rec.pause();
+        QTest::qWait(300);
+        rec.resume();
+        QTest::qWait(2500);
+        rec.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() == 1 || failedSpy.count() > 0, 20000);
+        QVERIFY2(failedSpy.isEmpty(), failedSpy.isEmpty() ? "" : qPrintable(failedSpy.first().first().toString()));
+
+        QProcess probe;
+        probe.start(QStringLiteral("ffprobe"),
+                    {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-show_entries"),
+                     QStringLiteral("stream=codec_name,profile,sample_rate,channels,pix_fmt"),
+                     QStringLiteral("-of"), QStringLiteral("default=nw=1"), job.outputPath});
+        QVERIFY(probe.waitForFinished(10000));
+        const QString info = QString::fromUtf8(probe.readAllStandardOutput());
+        QVERIFY2(info.contains(QStringLiteral("codec_name=h264")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("profile=High")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("pix_fmt=yuv420p")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("codec_name=aac")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("profile=LC")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("sample_rate=48000")), qPrintable(info));
+        QVERIFY2(info.contains(QStringLiteral("channels=2")), qPrintable(info));
+
+        QProcess ff;
+        ff.setProcessChannelMode(QProcess::MergedChannels);
+        ff.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-hide_banner"), QStringLiteral("-nostats"), QStringLiteral("-i"), job.outputPath,
+                  QStringLiteral("-vn"), QStringLiteral("-af"), QStringLiteral("loudnorm=print_format=json"),
+                  QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")});
+        QVERIFY(ff.waitForFinished(15000));
+        double lufs = 0;
+        QVERIFY(ScreenRecorder::parseMeasuredLoudness(ff.readAll(), &lufs));
+        QVERIFY2(qAbs(lufs + 14.0) < 2.0, qPrintable(QStringLiteral("成品响度 %1 LUFS").arg(lufs)));
     }
 
     void testRecorderPauseResumeEndToEnd() {
@@ -317,6 +431,8 @@ private slots:
         QVERIFY(a.contains(QStringLiteral("videoscale")));
         QVERIFY(a.contains(QStringLiteral("video/x-raw,width=2560,height=1440,pixel-aspect-ratio=1/1")));
         QVERIFY(a.contains(QStringLiteral("nvh264enc")));
+        QVERIFY(a.contains(QStringLiteral("gop-size=15")));
+        QVERIFY(a.contains(QStringLiteral("bframes=2")));
         QVERIFY(a.contains(QStringLiteral("h264parse")));
         QVERIFY(!a.contains(QStringLiteral("x264enc")));
         QVERIFY(a.contains(QStringLiteral("webrtcdsp")));
@@ -333,6 +449,7 @@ private slots:
         QVERIFY(!b.contains(QStringLiteral("webrtcdsp")));
         QVERIFY(!b.contains(QStringLiteral("volume")));
         QVERIFY(b.contains(QStringLiteral("vah264enc")));
+        QVERIFY(b.contains(QStringLiteral("b-frames=2")));
     }
 
     static double recordMeanVolume(int noiseLevel, const QString &path) {
@@ -340,6 +457,7 @@ private slots:
         job.settings.countdown = false;
         job.settings.audioMode = RecorderSettings::AudioMic;
         job.settings.noiseSuppression = noiseLevel;
+        job.settings.voiceEnhance = false; // 这里比的是降噪前后的原始音量，不能被响度统一拉平
         job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"), QStringLiteral("!"),
                                QStringLiteral("video/x-raw,width=320,height=240,framerate=30/1")};
         job.testVideoSize = QSize(320, 240);

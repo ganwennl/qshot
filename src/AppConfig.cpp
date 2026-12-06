@@ -173,6 +173,7 @@ AppConfig AppConfig::load() {
     r.micDevice = rec.value(QStringLiteral("micDevice")).toString();
     r.noiseSuppression = qBound(0, rec.value(QStringLiteral("noiseSuppression")).toInt(r.noiseSuppression), 3);
     r.micVolume = qBound(50, rec.value(QStringLiteral("micVolume")).toInt(r.micVolume), 300);
+    r.voiceEnhance = rec.value(QStringLiteral("voiceEnhance")).toBool(r.voiceEnhance);
     r.encoder = qBound(0, rec.value(QStringLiteral("encoder")).toInt(r.encoder), 3);
     r.countdown = rec.value(QStringLiteral("countdown")).toBool(r.countdown);
     r.showControlBar = rec.value(QStringLiteral("showControlBar")).toBool(r.showControlBar);
@@ -232,6 +233,7 @@ bool AppConfig::save() const {
     rec.insert(QStringLiteral("micDevice"), r.micDevice);
     rec.insert(QStringLiteral("noiseSuppression"), r.noiseSuppression);
     rec.insert(QStringLiteral("micVolume"), r.micVolume);
+    rec.insert(QStringLiteral("voiceEnhance"), r.voiceEnhance);
     rec.insert(QStringLiteral("encoder"), r.encoder);
     rec.insert(QStringLiteral("countdown"), r.countdown);
     rec.insert(QStringLiteral("showControlBar"), r.showControlBar);

@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPointer>
+#include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSlider>
@@ -37,6 +38,40 @@ private:
 };
 
 // 录屏设置面板（类似“视频录像专家”主界面）
+// 麦克风实时电平条：开着录屏面板时试音用，看得出有没有声音、会不会破音
+class MicLevelMeter : public QWidget {
+    Q_OBJECT
+public:
+    explicit MicLevelMeter(QWidget *parent = nullptr);
+    ~MicLevelMeter() override;
+    void start(const QString &device); // 空 = 系统默认麦克风
+    void stop();
+    void setGainPercent(int percent);
+    // 从 gst-launch -m 的一行输出里取峰值（dB），没有则返回 false
+    static bool parsePeakDb(const QByteArray &line, double *db);
+    // 试音提示：0 没声音 / 1 偏小 / 2 合适 / 3 太大会破音
+    static int verdict(double peakDb);
+
+signals:
+    void verdictChanged(int verdict);
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    QSize sizeHint() const override { return QSize(160, 14); }
+
+private:
+    void onOutput();
+    QProcess *m_proc = nullptr;
+    QString m_device;
+    QByteArray m_buffer;
+    double m_gainDb = 0;
+    double m_peakDb = -100;   // 当前显示值（带回落）
+    double m_holdDb = -100;   // 最近 2 秒的最大值，用来给提示
+    int m_holdTicks = 0;
+    int m_verdict = -1;
+    bool m_running = false;
+};
+
 class RecordDialog : public QDialog {
     Q_OBJECT
 public:
@@ -49,6 +84,9 @@ public:
 signals:
     void startRequested(const qshot::RecorderSettings &settings);
     void reprobeRequested();
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private:
     void refreshPreview();
@@ -70,6 +108,10 @@ private:
     QSlider *m_micVolume = nullptr;
     QLabel *m_micVolumeLabel = nullptr;
     QLabel *m_micHint = nullptr;
+    MicLevelMeter *m_micMeter = nullptr;
+    QLabel *m_micMeterLabel = nullptr;
+    QCheckBox *m_voiceCheck = nullptr;
+    void syncMicMeter();
     QComboBox *m_encoderCombo = nullptr;
     QLabel *m_hwLabel = nullptr;
     QLabel *m_planLabel = nullptr;

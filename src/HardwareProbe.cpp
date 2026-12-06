@@ -100,17 +100,20 @@ QStringList benchEncoderTail(EncoderKind kind) {
     case EncoderKind::Nvenc:
         return {QStringLiteral("!"), QStringLiteral("nvh264enc"), QStringLiteral("preset=p4"),
                 QStringLiteral("tune=high-quality"), QStringLiteral("rc-mode=vbr"), QStringLiteral("const-quality=23"),
+                QStringLiteral("gop-size=30"), QStringLiteral("bframes=2"),
                 QStringLiteral("!"), QStringLiteral("h264parse")};
     case EncoderKind::Vaapi:
         return {QStringLiteral("!"), QStringLiteral("vapostproc"), QStringLiteral("!"),
                 QStringLiteral("video/x-raw(memory:VAMemory),format=NV12"), QStringLiteral("!"),
                 QStringLiteral("vah264enc"), QStringLiteral("rate-control=cqp"), QStringLiteral("qpi=23"),
-                QStringLiteral("qpp=23"), QStringLiteral("qpb=23"), QStringLiteral("!"), QStringLiteral("h264parse")};
+                QStringLiteral("qpp=23"), QStringLiteral("qpb=23"), QStringLiteral("key-int-max=30"),
+                QStringLiteral("b-frames=2"), QStringLiteral("!"), QStringLiteral("h264parse")};
     default:
         return {QStringLiteral("!"), QStringLiteral("videoconvert"), QStringLiteral("n-threads=8"),
                 QStringLiteral("!"), QStringLiteral("video/x-raw,format=I420"), QStringLiteral("!"),
                 QStringLiteral("x264enc"), QStringLiteral("speed-preset=superfast"), QStringLiteral("pass=qual"),
-                QStringLiteral("quantizer=23"), QStringLiteral("threads=0")};
+                QStringLiteral("quantizer=23"), QStringLiteral("key-int-max=30"), QStringLiteral("bframes=2"),
+                QStringLiteral("threads=0")};
     }
 }
 

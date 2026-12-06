@@ -36,6 +36,10 @@ constexpr int kCountdownMs = 3000;
 constexpr qint64 kMinSegmentBytes = 2048;
 constexpr qint64 kStartMinFreeBytes = 1024LL * 1024 * 1024;   // 开始录制至少 1 GB
 constexpr qint64 kStopMinFreeBytes = 400LL * 1024 * 1024;     // 低于 400 MB 自动停止
+// YouTube 上传建议：响度 -14 LUFS，峰值留 1.5 dB 余量，AAC-LC 48 kHz 立体声 384 kbps
+constexpr double kTargetLufs = -14.0;
+constexpr double kSilenceLufs = -55.0;
+constexpr int kAacBitrate = 384000;
 
 QString randomToken(const char *prefix) {
     return QStringLiteral("%1_%2").arg(QLatin1String(prefix))
@@ -189,6 +193,44 @@ qint64 ScreenRecorder::freeBytes(const QString &path) {
     return info.isValid() ? info.bytesAvailable() : -1;
 }
 
+bool ScreenRecorder::wantsLoudnessPass(const RecorderSettings &s) {
+    const bool mic = s.audioMode == RecorderSettings::AudioMic || s.audioMode == RecorderSettings::AudioBoth;
+    return mic && s.voiceEnhance;
+}
+
+bool ScreenRecorder::parseMeasuredLoudness(const QByteArray &ffmpegLog, double *lufs) {
+    // loudnorm print_format=json 输出里的  "input_i" : "-23.45",
+    const int key = ffmpegLog.lastIndexOf("\"input_i\"");
+    if (key < 0) {
+        return false;
+    }
+    const int q1 = ffmpegLog.indexOf('"', ffmpegLog.indexOf(':', key));
+    const int q2 = q1 < 0 ? -1 : ffmpegLog.indexOf('"', q1 + 1);
+    if (q1 < 0 || q2 < 0) {
+        return false;
+    }
+    bool ok = false;
+    const double v = ffmpegLog.mid(q1 + 1, q2 - q1 - 1).trimmed().toDouble(&ok);
+    if (!ok || !qIsFinite(v) || v < kSilenceLufs) {
+        return false; // 静音（-inf）或几乎没声音：不放大
+    }
+    if (lufs) {
+        *lufs = v;
+    }
+    return true;
+}
+
+double ScreenRecorder::loudnessGainDb(double measuredLufs) {
+    // 最多放大 24 dB（再大只是在放大底噪）、最多压低 12 dB
+    return qBound(-12.0, kTargetLufs - measuredLufs, 24.0);
+}
+
+int ScreenRecorder::sourceMaxFramerate(int targetFps) {
+    // 系统限帧会略低于上限（实测要 30 给 27），留 1/3 余量保证不缺帧
+    const int fps = qBound(5, targetFps, 60);
+    return (fps * 4 + 2) / 3;
+}
+
 QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize *outputSize) {
     const RecorderSettings &s = req.settings;
     QStringList a = req.videoSource;
@@ -276,13 +318,15 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
     const int threads = qBound(2, QThread::idealThreadCount() / 2, 8);
     const int quantizer = s.quality <= 0 ? 28 : (s.quality == 1 ? 23 : 18);
     const EncoderKind enc = req.plan.outputSize.isEmpty() ? EncoderKind::X264 : req.plan.encoder;
+    // YouTube 上传建议：H.264 High、关键帧间隔为帧率的一半、2 个连续 B 帧、封闭 GOP
+    const int gop = qMax(1, fps / 2);
     a << QStringLiteral("!") << QStringLiteral("videoconvert") << QStringLiteral("n-threads=%1").arg(threads);
     if (enc == EncoderKind::Nvenc) {
         // NVENC 直接吃 BGRx，颜色转换在显卡里做
         a << QStringLiteral("!") << QStringLiteral("nvh264enc")
           << QStringLiteral("preset=p4") << QStringLiteral("tune=high-quality")
           << QStringLiteral("rc-mode=vbr") << QStringLiteral("const-quality=%1").arg(quantizer)
-          << QStringLiteral("gop-size=%1").arg(fps * 2)
+          << QStringLiteral("gop-size=%1").arg(gop) << QStringLiteral("bframes=2")
           << QStringLiteral("!") << QStringLiteral("video/x-h264,profile=high")
           << QStringLiteral("!") << QStringLiteral("h264parse");
     } else if (enc == EncoderKind::Vaapi) {
@@ -292,7 +336,7 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
           << QStringLiteral("rate-control=cqp")
           << QStringLiteral("qpi=%1").arg(quantizer) << QStringLiteral("qpp=%1").arg(quantizer)
           << QStringLiteral("qpb=%1").arg(quantizer)
-          << QStringLiteral("key-int-max=%1").arg(fps * 2)
+          << QStringLiteral("key-int-max=%1").arg(gop) << QStringLiteral("b-frames=2")
           << QStringLiteral("!") << QStringLiteral("h264parse");
     } else {
         QString preset = req.plan.x264Preset;
@@ -305,7 +349,7 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
           << QStringLiteral("speed-preset=%1").arg(preset)
           << QStringLiteral("pass=qual")
           << QStringLiteral("quantizer=%1").arg(quantizer)
-          << QStringLiteral("key-int-max=%1").arg(fps * 2)
+          << QStringLiteral("key-int-max=%1").arg(gop) << QStringLiteral("bframes=2")
           << QStringLiteral("threads=0")
           << QStringLiteral("!") << QStringLiteral("video/x-h264,profile=high");
     }
@@ -319,10 +363,15 @@ QStringList ScreenRecorder::buildPipelineArgs(const PipelineRequest &req, QSize 
           << QStringLiteral("!") << QStringLiteral("audio/x-raw,rate=48000,channels=2");
         return c;
     };
-    const QStringList aacTail = {
-        QStringLiteral("!"), QStringLiteral("avenc_aac"), QStringLiteral("bitrate=192000"),
-        QStringLiteral("!"), QStringLiteral("queue"),
-        QStringLiteral("!"), QStringLiteral("mux.")};
+    const QStringList aacTail = req.losslessAudio
+        ? QStringList{QStringLiteral("!"), QStringLiteral("audioconvert"),
+                      QStringLiteral("!"), QStringLiteral("flacenc"),
+                      QStringLiteral("!"), QStringLiteral("queue"),
+                      QStringLiteral("!"), QStringLiteral("mux.")}
+        : QStringList{QStringLiteral("!"), QStringLiteral("avenc_aac"),
+                      QStringLiteral("bitrate=%1").arg(kAacBitrate),
+                      QStringLiteral("!"), QStringLiteral("queue"),
+                      QStringLiteral("!"), QStringLiteral("mux.")};
 
     QList<QStringList> audioSources;
     const QStringList pulseBase = {QStringLiteral("pulsesrc"), QStringLiteral("client-name=QShot")};
@@ -731,7 +780,10 @@ void ScreenRecorder::startSegment() {
                   QStringLiteral("path=%1").arg(m_nodeId),
                   QStringLiteral("do-timestamp=true"),
                   QStringLiteral("keepalive-time=200"),
-                  QStringLiteral("always-copy=true")};
+                  QStringLiteral("always-copy=true"),
+                  QStringLiteral("!"),
+                  QStringLiteral("video/x-raw,max-framerate=%1/1")
+                      .arg(sourceMaxFramerate(m_plan.outputSize.isEmpty() ? m_job.settings.fps : m_plan.fps))};
     }
 
     PipelineRequest req;
@@ -741,6 +793,7 @@ void ScreenRecorder::startSegment() {
     req.settings = m_job.settings;
     req.plan = m_plan;
     req.webrtcDsp = m_job.hardware.encoders.isEmpty() || m_job.hardware.webrtcDsp;
+    req.losslessAudio = wantsLoudnessPass(m_job.settings);
     req.systemAudioOverride = m_job.testAudioSource;
     req.micOverride = m_job.testMicSource;
     req.segmentPath = QDir(m_tempDir).filePath(QStringLiteral("seg-%1.mkv").arg(++m_segmentCounter, 4, 10, QLatin1Char('0')));
@@ -986,13 +1039,12 @@ void ScreenRecorder::finalize() {
     runConcat();
 }
 
-void ScreenRecorder::runConcat() {
+QString ScreenRecorder::writeSegmentList() {
     QDir().mkpath(QFileInfo(m_job.outputPath).absolutePath());
     const QString listPath = QDir(m_tempDir).filePath(QStringLiteral("segments.txt"));
     QFile list(listPath);
     if (!list.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        failWith(QStringLiteral("无法写入分段列表"));
-        return;
+        return {};
     }
     m_segments.sort();
     for (const QString &seg : m_segments) {
@@ -1001,7 +1053,44 @@ void ScreenRecorder::runConcat() {
         list.write(QStringLiteral("file '%1'\n").arg(escaped).toUtf8());
     }
     list.close();
+    return listPath;
+}
 
+void ScreenRecorder::runConcat() {
+    const QString listPath = writeSegmentList();
+    if (listPath.isEmpty()) {
+        failWith(QStringLiteral("无法写入分段列表"));
+        return;
+    }
+    if (!wantsLoudnessPass(m_job.settings)) {
+        runMux(0, false);
+        return;
+    }
+    // 第一遍：只读声音，量出整段的实际响度
+    auto *ff = new QProcess(this);
+    ff->setProcessChannelMode(QProcess::MergedChannels);
+    connect(ff, &QProcess::finished, this, [this, ff](int, QProcess::ExitStatus) {
+        const QByteArray log = ff->readAll();
+        ff->deleteLater();
+        double lufs = 0;
+        runMux(parseMeasuredLoudness(log, &lufs) ? loudnessGainDb(lufs) : 0.0, true);
+    });
+    connect(ff, &QProcess::errorOccurred, this, [this, ff](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) {
+            ff->deleteLater();
+            runMux(0, true);
+        }
+    });
+    ff->start(QStringLiteral("ffmpeg"),
+              {QStringLiteral("-hide_banner"), QStringLiteral("-nostats"),
+               QStringLiteral("-f"), QStringLiteral("concat"), QStringLiteral("-safe"), QStringLiteral("0"),
+               QStringLiteral("-i"), listPath, QStringLiteral("-vn"),
+               QStringLiteral("-af"), QStringLiteral("loudnorm=I=%1:TP=-1.5:LRA=11:print_format=json").arg(kTargetLufs),
+               QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")});
+}
+
+void ScreenRecorder::runMux(double gainDb, bool reencodeAudio) {
+    const QString listPath = QDir(m_tempDir).filePath(QStringLiteral("segments.txt"));
     auto *ff = new QProcess(this);
     ff->setProcessChannelMode(QProcess::MergedChannels);
     connect(ff, &QProcess::finished, this, [this, ff](int code, QProcess::ExitStatus st) {
@@ -1027,12 +1116,23 @@ void ScreenRecorder::runConcat() {
                             .arg(lastLogLines(log), keep));
         }
     });
-    ff->start(QStringLiteral("ffmpeg"),
-              {QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
-               QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("concat"),
-               QStringLiteral("-safe"), QStringLiteral("0"), QStringLiteral("-i"), listPath,
-               QStringLiteral("-c"), QStringLiteral("copy"),
-               QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_job.outputPath});
+    QStringList args = {QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                        QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("concat"),
+                        QStringLiteral("-safe"), QStringLiteral("0"), QStringLiteral("-i"), listPath,
+                        QStringLiteral("-c:v"), QStringLiteral("copy")};
+    if (reencodeAudio) {
+        // 画面原样拷贝；声音整体调到目标响度，限幅防破音，再只编码一次 AAC
+        args << QStringLiteral("-af")
+             << QStringLiteral("volume=%1dB,alimiter=limit=0.841:level=false:attack=5:release=80")
+                    .arg(gainDb, 0, 'f', 2)
+             << QStringLiteral("-c:a") << QStringLiteral("aac")
+             << QStringLiteral("-b:a") << QString::number(kAacBitrate)
+             << QStringLiteral("-ar") << QStringLiteral("48000") << QStringLiteral("-ac") << QStringLiteral("2");
+    } else {
+        args << QStringLiteral("-c:a") << QStringLiteral("copy");
+    }
+    args << QStringLiteral("-movflags") << QStringLiteral("+faststart") << m_job.outputPath;
+    ff->start(QStringLiteral("ffmpeg"), args);
 }
 
 void ScreenRecorder::closePortalSession() {

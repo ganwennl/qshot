@@ -13,6 +13,8 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QRegularExpression>
+#include <QtMath>
 #include <QScreen>
 #include <QStandardItemModel>
 #include <QStorageInfo>
@@ -221,6 +223,153 @@ void WatermarkPreview::paintEvent(QPaintEvent *) {
     p.fillPath(path, c);
 }
 
+// ---------------------------------------------------------------- MicLevelMeter
+
+MicLevelMeter::MicLevelMeter(QWidget *parent)
+    : QWidget(parent) {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setFixedHeight(14);
+}
+
+MicLevelMeter::~MicLevelMeter() {
+    stop();
+}
+
+bool MicLevelMeter::parsePeakDb(const QByteArray &line, double *db) {
+    static const QRegularExpression re(QStringLiteral("peak=\\(GValueArray\\)<\\s*(-?inf|-?[0-9.]+)"));
+    const QRegularExpressionMatch m = re.match(QString::fromLatin1(line));
+    if (!m.hasMatch()) {
+        return false;
+    }
+    const QString v = m.captured(1);
+    bool ok = true;
+    const double d = v.contains(QLatin1String("inf")) ? -100.0 : v.toDouble(&ok);
+    if (!ok) {
+        return false;
+    }
+    if (db) {
+        *db = qBound(-100.0, d, 20.0);
+    }
+    return true;
+}
+
+int MicLevelMeter::verdict(double peakDb) {
+    if (peakDb < -50) {
+        return 0;
+    }
+    if (peakDb < -24) {
+        return 1;
+    }
+    return peakDb > -1.5 ? 3 : 2;
+}
+
+void MicLevelMeter::setGainPercent(int percent) {
+    m_gainDb = 20.0 * std::log10(qBound(50, percent, 300) / 100.0);
+}
+
+void MicLevelMeter::start(const QString &device) {
+    if (m_running && device == m_device) {
+        return;
+    }
+    stop();
+    m_device = device;
+    m_proc = new QProcess(this);
+    m_proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(m_proc, &QProcess::readyRead, this, &MicLevelMeter::onOutput);
+    QStringList args = {QStringLiteral("-m"), QStringLiteral("pulsesrc"), QStringLiteral("client-name=QShot")};
+    if (!device.isEmpty()) {
+        QString d = device;
+        d.remove(QLatin1Char('"'));
+        args << QStringLiteral("device=\"%1\"").arg(d);
+    }
+    args << QStringLiteral("!") << QStringLiteral("audioconvert")
+         << QStringLiteral("!") << QStringLiteral("audio/x-raw,channels=1")
+         << QStringLiteral("!") << QStringLiteral("level") << QStringLiteral("interval=80000000")
+         << QStringLiteral("post-messages=true")
+         << QStringLiteral("!") << QStringLiteral("fakesink") << QStringLiteral("sync=false");
+    m_proc->start(QStringLiteral("gst-launch-1.0"), args);
+    m_running = true;
+    m_peakDb = m_holdDb = -100;
+    m_holdTicks = 0;
+    update();
+}
+
+void MicLevelMeter::stop() {
+    if (m_proc) {
+        m_proc->disconnect(this);
+        m_proc->kill();
+        m_proc->waitForFinished(500);
+        delete m_proc;
+        m_proc = nullptr;
+    }
+    m_buffer.clear();
+    m_running = false;
+    m_peakDb = m_holdDb = -100;
+    if (m_verdict != -1) {
+        m_verdict = -1;
+        emit verdictChanged(-1);
+    }
+    update();
+}
+
+void MicLevelMeter::onOutput() {
+    m_buffer.append(m_proc->readAll());
+    bool got = false;
+    double latest = -100;
+    int nl;
+    while ((nl = m_buffer.indexOf('\n')) >= 0) {
+        const QByteArray line = m_buffer.left(nl);
+        m_buffer.remove(0, nl + 1);
+        double db = 0;
+        if (line.contains("level,") && parsePeakDb(line, &db)) {
+            latest = got ? qMax(latest, db) : db;
+            got = true;
+        }
+    }
+    if (m_buffer.size() > 65536) {
+        m_buffer.clear();
+    }
+    if (!got) {
+        return;
+    }
+    latest += m_gainDb;
+    m_peakDb = qMax(latest, m_peakDb - 3.0); // 快升慢降
+    if (latest >= m_holdDb || ++m_holdTicks > 25) {
+        m_holdDb = latest;
+        m_holdTicks = 0;
+    }
+    const int v = verdict(m_holdDb);
+    if (v != m_verdict) {
+        m_verdict = v;
+        emit verdictChanged(v);
+    }
+    update();
+}
+
+void MicLevelMeter::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF r = QRectF(rect()).adjusted(0.5, 2.5, -0.5, -2.5);
+    p.setPen(QColor(0x94, 0xA3, 0xB8));
+    p.setBrush(QColor(0xE2, 0xE8, 0xF0));
+    p.drawRoundedRect(r, 3, 3);
+    if (!m_running) {
+        return;
+    }
+    // -60 dB ~ 0 dB 映射到整条
+    const double frac = qBound(0.0, (m_peakDb + 60.0) / 60.0, 1.0);
+    if (frac <= 0) {
+        return;
+    }
+    const int v = verdict(m_peakDb);
+    const QColor fill = v == 3 ? QColor(0xDC, 0x26, 0x26) : (v == 1 ? QColor(0xD9, 0x77, 0x06) : QColor(0x16, 0xA3, 0x4A));
+    QRectF bar = r.adjusted(1, 1, -1, -1);
+    bar.setWidth(bar.width() * frac);
+    p.setPen(Qt::NoPen);
+    p.setBrush(fill);
+    p.drawRoundedRect(bar, 2, 2);
+}
+
 // ---------------------------------------------------------------- RecordDialog
 
 RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recordShortcut,
@@ -346,6 +495,30 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     volLay->addWidget(m_micVolume, 1);
     volLay->addWidget(m_micVolumeLabel);
     audioForm->addRow(QStringLiteral("麦克风音量："), volRow);
+
+    auto *meterRow = new QWidget(audioGroup);
+    auto *meterLay = new QHBoxLayout(meterRow);
+    meterLay->setContentsMargins(0, 0, 0, 0);
+    m_micMeter = new MicLevelMeter(meterRow);
+    m_micMeterLabel = new QLabel(meterRow);
+    // 预留最长文案的宽度，文字变化时不挤动布局
+    m_micMeterLabel->setMinimumWidth(QFontMetrics(font()).horizontalAdvance(QStringLiteral("太大，会破音")) + 4);
+    meterLay->addWidget(m_micMeter, 1);
+    meterLay->addWidget(m_micMeterLabel);
+    audioForm->addRow(QStringLiteral("试音："), meterRow);
+    connect(m_micMeter, &MicLevelMeter::verdictChanged, this, [this](int v) {
+        static const char *texts[] = {"没有声音", "偏小", "合适", "太大，会破音"};
+        m_micMeterLabel->setText(v < 0 ? QString() : QString::fromUtf8(texts[qBound(0, v, 3)]));
+        m_micMeterLabel->setStyleSheet(v == 2 ? QStringLiteral("color: #15803D;")
+                                              : (v == 3 ? QStringLiteral("color: #DC2626;")
+                                                        : QStringLiteral("color: #B45309;")));
+    });
+
+    m_voiceCheck = new QCheckBox(QStringLiteral("人声增强（响度统一到 YouTube 标准）"), audioGroup);
+    m_voiceCheck->setChecked(initial.voiceEnhance);
+    m_voiceCheck->setToolTip(QStringLiteral("录了麦克风时，保存前把整段声音调到 -14 LUFS 并限幅防破音，\n"
+                                            "说话声小也不用自己调音量；保存会多花几秒到几十秒。"));
+    audioForm->addRow(QString(), m_voiceCheck);
 
     m_micHint = new QLabel(audioGroup);
     m_micHint->setWordWrap(true);
@@ -479,6 +652,8 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     connect(m_wmTime, &QCheckBox::toggled, this, refresh);
     connect(m_micVolume, &QSlider::valueChanged, this, refresh);
     connect(m_audioCombo, &QComboBox::currentIndexChanged, this, refresh);
+    connect(m_micCombo, &QComboBox::currentIndexChanged, this, [this]() { syncMicMeter(); });
+    connect(this, &QDialog::finished, this, [this]() { m_micMeter->stop(); });
     connect(m_dirEdit, &QLineEdit::textChanged, this, refresh);
     auto plan = [this]() { refreshPlan(); };
     connect(m_fpsCombo, &QComboBox::currentIndexChanged, this, plan);
@@ -488,6 +663,25 @@ RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recor
     reloadMicrophones();
     refreshPreview();
     setHardwareInfo(hardware, probing);
+}
+
+void RecordDialog::showEvent(QShowEvent *event) {
+    QDialog::showEvent(event);
+    syncMicMeter();
+}
+
+void RecordDialog::syncMicMeter() {
+    if (!m_micMeter || !m_audioCombo || !m_micCombo) {
+        return;
+    }
+    const int mode = m_audioCombo->currentIndex();
+    const bool micUsed = mode == RecorderSettings::AudioMic || mode == RecorderSettings::AudioBoth;
+    m_micMeter->setGainPercent(m_micVolume->value());
+    if (micUsed && isVisible() && m_micCombo->property("micCount").toInt() > 0) {
+        m_micMeter->start(m_micCombo->currentData().toString());
+    } else {
+        m_micMeter->stop();
+    }
 }
 
 void RecordDialog::reloadMicrophones() {
@@ -570,6 +764,7 @@ RecorderSettings RecordDialog::settings() const {
     s.micDevice = m_micCombo->currentData().toString();
     s.noiseSuppression = m_noiseCombo->currentIndex();
     s.micVolume = m_micVolume->value();
+    s.voiceEnhance = m_voiceCheck->isChecked();
     s.encoder = m_encoderCombo->currentData().toInt();
     s.countdown = m_countdownCheck->isChecked();
     s.showControlBar = m_controlBarCheck->isChecked();
@@ -595,6 +790,8 @@ void RecordDialog::refreshPreview() {
     m_micCombo->setEnabled(micUsed);
     m_noiseCombo->setEnabled(micUsed && (!m_hardware.benchmarked || m_hardware.webrtcDsp));
     m_micVolume->setEnabled(micUsed);
+    m_voiceCheck->setEnabled(micUsed);
+    syncMicMeter();
     QStringList hints;
     if (micUsed && m_micCombo->property("micCount").toInt() == 0) {
         hints << QStringLiteral("未检测到麦克风，插上后点“刷新”。");

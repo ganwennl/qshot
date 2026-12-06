@@ -31,6 +31,7 @@ struct RecorderSettings {
     QString micDevice;           // 空 = 系统默认麦克风
     int noiseSuppression = 1;    // 0 关闭 / 1 标准 / 2 强 / 3 极强
     int micVolume = 100;         // 麦克风音量百分比 50~300
+    bool voiceEnhance = true;    // 录麦克风时，保存前把整体响度统一到 YouTube 标准（-14 LUFS）
     int encoder = 0;             // EncoderKind：0 自动 / 1 NVIDIA / 2 核显 / 3 CPU
     bool countdown = true;
     bool showControlBar = true;
