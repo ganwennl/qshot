@@ -81,7 +81,8 @@ int main(int argc, char *argv[]) {
 
     parser.addPositionalArgument(
         QStringLiteral("command"),
-        QStringLiteral("子命令: gui (默认区域截图) | full (全屏快存) | pin (剪贴板贴图) | settings (设置) | quit (退出守护进程)"));
+        QStringLiteral("子命令: gui (默认区域截图) | full (全屏快存) | pin (剪贴板贴图) | record (录屏 开始/停止) | "
+                       "record-pause (录屏 暂停/继续) | record-stop (停止录屏并保存) | settings (设置) | quit (退出守护进程)"));
 
     QCommandLineOption daemonOpt(
         {QStringLiteral("D"), QStringLiteral("daemon")},
@@ -148,6 +149,19 @@ int main(int argc, char *argv[]) {
         if (subcmd == QLatin1String("settings") && sendCommandToRunningDaemon(QStringLiteral("OpenSettings"))) {
             return 0;
         }
+        if (subcmd == QLatin1String("record") && sendCommandToRunningDaemon(QStringLiteral("ToggleRecording"))) {
+            return 0;
+        }
+        if (subcmd == QLatin1String("record-pause") &&
+            sendCommandToRunningDaemon(QStringLiteral("TogglePauseRecording"))) {
+            return 0;
+        }
+        if (subcmd == QLatin1String("record-stop") && sendCommandToRunningDaemon(QStringLiteral("StopRecording"))) {
+            return 0;
+        }
+        if (subcmd == QLatin1String("record-pause") || subcmd == QLatin1String("record-stop")) {
+            return 0; // 后台没有在录制，无需启动
+        }
     }
 
     qshot::QShotDaemon daemon;
@@ -169,6 +183,8 @@ int main(int argc, char *argv[]) {
                 daemon.TriggerPinClipboard();
             } else if (subcmd == QLatin1String("settings")) {
                 daemon.OpenSettings();
+            } else if (subcmd == QLatin1String("record")) {
+                daemon.OpenRecorder();
             }
         });
     }

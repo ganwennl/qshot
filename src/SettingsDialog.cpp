@@ -67,6 +67,16 @@ SettingsDialog::SettingsDialog(const AppConfig &initialConfig, QWidget *parent)
         makeShortcutRow(m_pinEdit, initialConfig.pinShortcut,
                         QStringLiteral("设为 F3"), QStringLiteral("F3")));
 
+    hotkeyForm->addRow(
+        QStringLiteral("录屏 开始/停止："),
+        makeShortcutRow(m_recordEdit, initialConfig.recordShortcut,
+                        QStringLiteral("默认 Ctrl+Alt+R"), QStringLiteral("Ctrl+Alt+R")));
+
+    hotkeyForm->addRow(
+        QStringLiteral("录屏 暂停/继续："),
+        makeShortcutRow(m_recordPauseEdit, initialConfig.recordPauseShortcut,
+                        QStringLiteral("默认 Ctrl+Alt+Space"), QStringLiteral("Ctrl+Alt+Space")));
+
     auto *tipLabel = new QLabel(
         QStringLiteral("提示：截图内部支持快捷键 1~9 切换矩形/椭圆/箭头/直线/画笔/荧光笔/马赛克/序号/文字，"
                        "C 复制色值，P 贴图，Ctrl+Z 撤销，Enter 或双击完成复制。"),
@@ -131,6 +141,10 @@ void SettingsDialog::onAccept() {
     m_result.captureShortcut = m_captureEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.secondaryCaptureShortcut = m_secondaryCaptureEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
     m_result.pinShortcut = m_pinEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    m_result.recordShortcut = m_recordEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    m_result.recordPauseShortcut = m_recordPauseEdit->keySequence().toString(QKeySequence::PortableText).trimmed();
+    // 录屏参数在录屏面板里改，这里以磁盘上最新的为准，避免覆盖
+    m_result.recorder = AppConfig::load().recorder;
     m_result.saveDirectory = m_saveDirEdit->text().trimmed().isEmpty()
         ? AppConfig::defaultSaveDirectory()
         : m_saveDirEdit->text().trimmed();

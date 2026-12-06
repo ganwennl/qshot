@@ -37,9 +37,9 @@ Icon=qshot
 StartupWMClass=qshot
 Terminal=false
 Categories=Utility;
-Keywords=screenshot;snip;paste;mosaic;qshot;截图;轻截;贴图;马赛克;
+Keywords=screenshot;snip;paste;mosaic;record;screencast;qshot;截图;轻截;贴图;马赛克;录屏;录像;
 StartupNotify=false
-Actions=Daemon;Pin;DelayCapture;Settings;
+Actions=Daemon;Pin;DelayCapture;Record;Settings;
 
 [Desktop Action Daemon]
 Name=重启后台托盘服务
@@ -52,6 +52,10 @@ Exec=${HOME}/.local/bin/qshot pin
 [Desktop Action DelayCapture]
 Name=延时 3 秒截图
 Exec=${HOME}/.local/bin/qshot gui --delay 3000
+
+[Desktop Action Record]
+Name=录屏
+Exec=${HOME}/.local/bin/qshot record
 
 [Desktop Action Settings]
 Name=快捷键与偏好设置

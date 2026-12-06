@@ -28,6 +28,8 @@ private:
     QKeySequenceEdit *m_captureEdit = nullptr;
     QKeySequenceEdit *m_secondaryCaptureEdit = nullptr;
     QKeySequenceEdit *m_pinEdit = nullptr;
+    QKeySequenceEdit *m_recordEdit = nullptr;
+    QKeySequenceEdit *m_recordPauseEdit = nullptr;
     QLineEdit *m_saveDirEdit = nullptr;
     QCheckBox *m_autoCopyCheck = nullptr;
     QCheckBox *m_smartWinCheck = nullptr;

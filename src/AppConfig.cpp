@@ -76,6 +76,14 @@ QString AppConfig::defaultSaveDirectory() {
     return QDir(pictures).filePath(QStringLiteral("Screenshots"));
 }
 
+QString RecorderSettings::defaultVideoDirectory() {
+    QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    if (movies.isEmpty()) {
+        movies = QDir::home().filePath(QStringLiteral("Videos"));
+    }
+    return QDir(movies).filePath(QStringLiteral("QShot"));
+}
+
 QString AppConfig::executableCommandPath() {
     const QString localBin = QDir::home().filePath(QStringLiteral(".local/bin/qshot"));
     if (QFileInfo::exists(localBin)) {
@@ -88,6 +96,7 @@ QString AppConfig::executableCommandPath() {
 AppConfig AppConfig::load() {
     AppConfig cfg;
     cfg.saveDirectory = defaultSaveDirectory();
+    cfg.recorder.videoDirectory = RecorderSettings::defaultVideoDirectory();
 
     QFile file(configFilePath());
     if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
@@ -123,6 +132,39 @@ AppConfig AppConfig::load() {
         cfg.defaultColor = loadedColor;
     }
     cfg.sizePreset = qBound(0, obj.value(QStringLiteral("sizePreset")).toInt(1), 2);
+    if (obj.contains(QStringLiteral("recordShortcut"))) {
+        cfg.recordShortcut = obj.value(QStringLiteral("recordShortcut")).toString().trimmed();
+    }
+    if (obj.contains(QStringLiteral("recordPauseShortcut"))) {
+        cfg.recordPauseShortcut = obj.value(QStringLiteral("recordPauseShortcut")).toString().trimmed();
+    }
+
+    const QJsonObject rec = obj.value(QStringLiteral("recorder")).toObject();
+    RecorderSettings &r = cfg.recorder;
+    r.regionMode = rec.value(QStringLiteral("regionMode")).toBool(r.regionMode);
+    const QJsonObject region = rec.value(QStringLiteral("lastRegion")).toObject();
+    r.lastRegion = QRect(region.value(QStringLiteral("x")).toInt(), region.value(QStringLiteral("y")).toInt(),
+                         region.value(QStringLiteral("w")).toInt(), region.value(QStringLiteral("h")).toInt());
+    const int fps = rec.value(QStringLiteral("fps")).toInt(r.fps);
+    r.fps = (fps == 15 || fps == 24 || fps == 30 || fps == 60) ? fps : 30;
+    r.quality = qBound(0, rec.value(QStringLiteral("quality")).toInt(r.quality), 2);
+    r.audioMode = qBound(0, rec.value(QStringLiteral("audioMode")).toInt(r.audioMode), 3);
+    r.countdown = rec.value(QStringLiteral("countdown")).toBool(r.countdown);
+    r.showControlBar = rec.value(QStringLiteral("showControlBar")).toBool(r.showControlBar);
+    const QString videoDir = rec.value(QStringLiteral("videoDirectory")).toString().trimmed();
+    if (!videoDir.isEmpty()) {
+        r.videoDirectory = videoDir;
+    }
+    r.watermarkEnabled = rec.value(QStringLiteral("watermarkEnabled")).toBool(r.watermarkEnabled);
+    r.watermarkText = rec.value(QStringLiteral("watermarkText")).toString();
+    r.watermarkPosition = qBound(0, rec.value(QStringLiteral("watermarkPosition")).toInt(r.watermarkPosition), 4);
+    r.watermarkFontSize = qBound(10, rec.value(QStringLiteral("watermarkFontSize")).toInt(r.watermarkFontSize), 120);
+    const QColor wmColor(rec.value(QStringLiteral("watermarkColor")).toString(QStringLiteral("#FFFFFF")));
+    if (wmColor.isValid()) {
+        r.watermarkColor = wmColor;
+    }
+    r.watermarkOpacity = qBound(10, rec.value(QStringLiteral("watermarkOpacity")).toInt(r.watermarkOpacity), 100);
+    r.watermarkWithTime = rec.value(QStringLiteral("watermarkWithTime")).toBool(r.watermarkWithTime);
     return cfg;
 }
 
@@ -141,6 +183,30 @@ bool AppConfig::save() const {
     obj.insert(QStringLiteral("autostart"), autostart);
     obj.insert(QStringLiteral("defaultColor"), defaultColor.name(QColor::HexRgb));
     obj.insert(QStringLiteral("sizePreset"), qBound(0, sizePreset, 2));
+    obj.insert(QStringLiteral("recordShortcut"), recordShortcut);
+    obj.insert(QStringLiteral("recordPauseShortcut"), recordPauseShortcut);
+
+    const RecorderSettings &r = recorder;
+    QJsonObject rec;
+    rec.insert(QStringLiteral("regionMode"), r.regionMode);
+    rec.insert(QStringLiteral("lastRegion"), QJsonObject{
+        {QStringLiteral("x"), r.lastRegion.x()}, {QStringLiteral("y"), r.lastRegion.y()},
+        {QStringLiteral("w"), r.lastRegion.width()}, {QStringLiteral("h"), r.lastRegion.height()}});
+    rec.insert(QStringLiteral("fps"), r.fps);
+    rec.insert(QStringLiteral("quality"), r.quality);
+    rec.insert(QStringLiteral("audioMode"), r.audioMode);
+    rec.insert(QStringLiteral("countdown"), r.countdown);
+    rec.insert(QStringLiteral("showControlBar"), r.showControlBar);
+    rec.insert(QStringLiteral("videoDirectory"),
+               r.videoDirectory.isEmpty() ? RecorderSettings::defaultVideoDirectory() : r.videoDirectory);
+    rec.insert(QStringLiteral("watermarkEnabled"), r.watermarkEnabled);
+    rec.insert(QStringLiteral("watermarkText"), r.watermarkText);
+    rec.insert(QStringLiteral("watermarkPosition"), r.watermarkPosition);
+    rec.insert(QStringLiteral("watermarkFontSize"), r.watermarkFontSize);
+    rec.insert(QStringLiteral("watermarkColor"), r.watermarkColor.name(QColor::HexRgb));
+    rec.insert(QStringLiteral("watermarkOpacity"), r.watermarkOpacity);
+    rec.insert(QStringLiteral("watermarkWithTime"), r.watermarkWithTime);
+    obj.insert(QStringLiteral("recorder"), rec);
 
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -182,6 +248,8 @@ QString AppConfig::qtShortcutToGnome(const QString &portableShortcut) {
     QString mainToken = parts.last().trimmed();
     if (mainToken.size() == 1 && mainToken.at(0).isLetterOrNumber()) {
         mainToken = mainToken.toLower();
+    } else if (mainToken.compare(QLatin1String("Space"), Qt::CaseInsensitive) == 0) {
+        mainToken = QStringLiteral("space");
     } else if (mainToken.compare(QLatin1String("Esc"), Qt::CaseInsensitive) == 0) {
         mainToken = QStringLiteral("Escape");
     } else if (mainToken.compare(QLatin1String("PgUp"), Qt::CaseInsensitive) == 0) {
@@ -224,6 +292,8 @@ QString AppConfig::gnomeShortcutToQt(const QString &gnomeBinding) {
     QString mainToken = raw.trimmed();
     if (mainToken.size() == 1 && mainToken.at(0).isLetter()) {
         mainToken = mainToken.toUpper();
+    } else if (mainToken.compare(QLatin1String("space"), Qt::CaseInsensitive) == 0) {
+        mainToken = QStringLiteral("Space");
     }
     if (!mainToken.isEmpty()) {
         parts.append(mainToken);
@@ -339,6 +409,10 @@ bool AppConfig::syncGnomeShortcuts(QString *errorOut) const {
          QStringLiteral("%1 gui").arg(binPath), qtShortcutToGnome(secondaryCaptureShortcut)},
         {QStringLiteral("qshot-pin"), QStringLiteral("QShot 贴图"),
          QStringLiteral("%1 pin").arg(binPath), qtShortcutToGnome(pinShortcut)},
+        {QStringLiteral("qshot-record"), QStringLiteral("QShot 录屏 开始/停止"),
+         QStringLiteral("%1 record").arg(binPath), qtShortcutToGnome(recordShortcut)},
+        {QStringLiteral("qshot-record-pause"), QStringLiteral("QShot 录屏 暂停/继续"),
+         QStringLiteral("%1 record-pause").arg(binPath), qtShortcutToGnome(recordPauseShortcut)},
     };
 
     for (const BindingSpec &spec : specs) {

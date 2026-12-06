@@ -24,6 +24,10 @@ add_library(qshot_core STATIC
     src/SettingsDialog.cpp
     src/QShotDaemon.h
     src/QShotDaemon.cpp
+    src/ScreenRecorder.h
+    src/ScreenRecorder.cpp
+    src/RecordWidgets.h
+    src/RecordWidgets.cpp
     resources.qrc
 )
 

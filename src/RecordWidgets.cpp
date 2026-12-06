@@ -1,0 +1,562 @@
+#include "RecordWidgets.h"
+
+#include <QButtonGroup>
+#include <QColorDialog>
+#include <QDesktopServices>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScreen>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWindow>
+
+namespace qshot {
+
+QString formatDuration(qint64 ms) {
+    const qint64 total = qMax<qint64>(0, ms / 1000);
+    return QStringLiteral("%1:%2:%3")
+        .arg(total / 3600, 2, 10, QLatin1Char('0'))
+        .arg((total / 60) % 60, 2, 10, QLatin1Char('0'))
+        .arg(total % 60, 2, 10, QLatin1Char('0'));
+}
+
+// ---------------------------------------------------------------- WatermarkPreview
+
+WatermarkPreview::WatermarkPreview(QWidget *parent)
+    : QWidget(parent) {
+    setMinimumSize(240, 135);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+}
+
+void WatermarkPreview::setSettings(const RecorderSettings &s) {
+    m_settings = s;
+    update();
+}
+
+void WatermarkPreview::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    const int w = width();
+    const int h = qMin(height(), w * 9 / 16);
+    const QRect frame((width() - h * 16 / 9) / 2, 0, h * 16 / 9, h);
+    QLinearGradient g(frame.topLeft(), frame.bottomRight());
+    g.setColorAt(0, QColor(0x33, 0x41, 0x55));
+    g.setColorAt(1, QColor(0x1E, 0x29, 0x3B));
+    p.fillRect(frame, g);
+    // 模拟桌面窗口
+    p.fillRect(frame.adjusted(frame.width() / 8, frame.height() / 6, -frame.width() / 4, -frame.height() / 4),
+               QColor(0xF1, 0xF5, 0xF9));
+    p.fillRect(QRect(frame.left() + frame.width() / 8, frame.top() + frame.height() / 6,
+                     frame.width() * 5 / 8, frame.height() / 14),
+               QColor(0xCB, 0xD5, 0xE1));
+
+    const RecorderSettings &s = m_settings;
+    QString text = s.watermarkText.trimmed();
+    if (s.watermarkWithTime) {
+        text = (text.isEmpty() ? QString() : text + QLatin1Char(' ')) + QStringLiteral("2026-12-06 09:30:00");
+    }
+    if (!s.watermarkEnabled || text.isEmpty()) {
+        p.setPen(QColor(255, 255, 255, 140));
+        p.drawText(frame, Qt::AlignCenter, s.watermarkEnabled ? QStringLiteral("请输入水印文字")
+                                                              : QStringLiteral("未启用文字水印"));
+        return;
+    }
+    const qreal scale = frame.height() / 1080.0;
+    QFont f(QStringLiteral("Noto Sans CJK SC"));
+    f.setBold(true);
+    f.setPixelSize(qMax(6, qRound(s.watermarkFontSize * scale)));
+    const int pad = qMax(3, qRound(24 * scale));
+    const QFontMetrics fm(f);
+    const QSize ts(fm.horizontalAdvance(text), fm.height());
+    QPoint pos;
+    switch (s.watermarkPosition) {
+    case RecorderSettings::TopLeft: pos = QPoint(frame.left() + pad, frame.top() + pad); break;
+    case RecorderSettings::TopRight: pos = QPoint(frame.right() - pad - ts.width(), frame.top() + pad); break;
+    case RecorderSettings::BottomLeft: pos = QPoint(frame.left() + pad, frame.bottom() - pad - ts.height()); break;
+    case RecorderSettings::Center: pos = frame.center() - QPoint(ts.width() / 2, ts.height() / 2); break;
+    default: pos = QPoint(frame.right() - pad - ts.width(), frame.bottom() - pad - ts.height()); break;
+    }
+    QPainterPath path;
+    path.addText(QPointF(pos.x(), pos.y() + fm.ascent()), f, text);
+    const int alpha = qBound(26, qRound(s.watermarkOpacity * 2.55), 255);
+    p.setClipRect(frame);
+    p.strokePath(path, QPen(QColor(0, 0, 0, alpha * 3 / 4), qMax(1.0, 2.0 * scale * 2)));
+    QColor c = s.watermarkColor;
+    c.setAlpha(alpha);
+    p.fillPath(path, c);
+}
+
+// ---------------------------------------------------------------- RecordDialog
+
+RecordDialog::RecordDialog(const RecorderSettings &initial, const QString &recordShortcut,
+                           const QString &pauseShortcut, QWidget *parent)
+    : QDialog(parent), m_base(initial), m_wmColor(initial.watermarkColor) {
+    setWindowTitle(QStringLiteral("QShot 录屏"));
+    setMinimumWidth(520);
+
+    auto *main = new QVBoxLayout(this);
+    main->setSpacing(10);
+
+    auto *basic = new QGroupBox(QStringLiteral("录制设置"), this);
+    auto *form = new QFormLayout(basic);
+
+    auto *rangeRow = new QWidget(basic);
+    auto *rangeLay = new QHBoxLayout(rangeRow);
+    rangeLay->setContentsMargins(0, 0, 0, 0);
+    m_fullRadio = new QRadioButton(QStringLiteral("整个屏幕"), rangeRow);
+    m_regionRadio = new QRadioButton(QStringLiteral("选择区域"), rangeRow);
+    (initial.regionMode ? m_regionRadio : m_fullRadio)->setChecked(true);
+    rangeLay->addWidget(m_fullRadio);
+    rangeLay->addWidget(m_regionRadio);
+    rangeLay->addStretch(1);
+    form->addRow(QStringLiteral("录制范围："), rangeRow);
+
+    m_fpsCombo = new QComboBox(basic);
+    for (int fps : {15, 24, 30, 60}) {
+        m_fpsCombo->addItem(QStringLiteral("%1 帧/秒").arg(fps), fps);
+    }
+    m_fpsCombo->setCurrentIndex(qMax(0, m_fpsCombo->findData(initial.fps)));
+    form->addRow(QStringLiteral("帧率："), m_fpsCombo);
+
+    m_qualityCombo = new QComboBox(basic);
+    m_qualityCombo->addItems({QStringLiteral("标准（文件小）"), QStringLiteral("高清（推荐）"),
+                              QStringLiteral("超清（文件大）")});
+    m_qualityCombo->setCurrentIndex(qBound(0, initial.quality, 2));
+    form->addRow(QStringLiteral("画质："), m_qualityCombo);
+
+    m_audioCombo = new QComboBox(basic);
+    m_audioCombo->addItems({QStringLiteral("不录声音"), QStringLiteral("电脑声音"),
+                            QStringLiteral("麦克风"), QStringLiteral("电脑声音 + 麦克风")});
+    m_audioCombo->setCurrentIndex(qBound(0, initial.audioMode, 3));
+    form->addRow(QStringLiteral("声音："), m_audioCombo);
+
+    m_countdownCheck = new QCheckBox(QStringLiteral("开始前倒计时 3 秒"), basic);
+    m_countdownCheck->setChecked(initial.countdown);
+    m_controlBarCheck = new QCheckBox(QStringLiteral("显示录制控制条（全屏录制时控制条会被录进画面）"), basic);
+    m_controlBarCheck->setChecked(initial.showControlBar);
+    form->addRow(QString(), m_countdownCheck);
+    form->addRow(QString(), m_controlBarCheck);
+
+    auto *dirRow = new QWidget(basic);
+    auto *dirLay = new QHBoxLayout(dirRow);
+    dirLay->setContentsMargins(0, 0, 0, 0);
+    m_dirEdit = new QLineEdit(initial.videoDirectory.isEmpty() ? RecorderSettings::defaultVideoDirectory()
+                                                               : initial.videoDirectory, dirRow);
+    auto *browse = new QPushButton(QStringLiteral("浏览..."), dirRow);
+    auto *openDir = new QPushButton(QStringLiteral("打开"), dirRow);
+    dirLay->addWidget(m_dirEdit, 1);
+    dirLay->addWidget(browse);
+    dirLay->addWidget(openDir);
+    connect(browse, &QPushButton::clicked, this, [this]() {
+        const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("选择录像保存目录"), m_dirEdit->text());
+        if (!d.isEmpty()) {
+            m_dirEdit->setText(d);
+        }
+    });
+    connect(openDir, &QPushButton::clicked, this, [this]() {
+        QDir().mkpath(m_dirEdit->text());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_dirEdit->text()));
+    });
+    form->addRow(QStringLiteral("保存到："), dirRow);
+    main->addWidget(basic);
+
+    m_wmGroup = new QGroupBox(QStringLiteral("文字水印"), this);
+    m_wmGroup->setCheckable(true);
+    m_wmGroup->setChecked(initial.watermarkEnabled);
+    auto *wmLay = new QHBoxLayout(m_wmGroup);
+    auto *wmForm = new QFormLayout();
+    m_wmText = new QLineEdit(initial.watermarkText, m_wmGroup);
+    m_wmText->setPlaceholderText(QStringLiteral("例如：仅供内部学习使用"));
+    m_wmText->setMaxLength(80);
+    wmForm->addRow(QStringLiteral("文字："), m_wmText);
+    m_wmPos = new QComboBox(m_wmGroup);
+    m_wmPos->addItems({QStringLiteral("左上角"), QStringLiteral("右上角"), QStringLiteral("左下角"),
+                       QStringLiteral("右下角"), QStringLiteral("正中间")});
+    m_wmPos->setCurrentIndex(qBound(0, initial.watermarkPosition, 4));
+    wmForm->addRow(QStringLiteral("位置："), m_wmPos);
+    m_wmSize = new QSpinBox(m_wmGroup);
+    m_wmSize->setRange(10, 120);
+    m_wmSize->setValue(initial.watermarkFontSize);
+    m_wmSize->setSuffix(QStringLiteral(" 号"));
+    m_wmSize->setToolTip(QStringLiteral("以 1080p 画面为基准，4K 录制时自动等比放大"));
+    wmForm->addRow(QStringLiteral("字号："), m_wmSize);
+    m_wmColorBtn = new QPushButton(m_wmGroup);
+    m_wmColorBtn->setFixedWidth(80);
+    connect(m_wmColorBtn, &QPushButton::clicked, this, &RecordDialog::pickColor);
+    wmForm->addRow(QStringLiteral("颜色："), m_wmColorBtn);
+    auto *opRow = new QWidget(m_wmGroup);
+    auto *opLay = new QHBoxLayout(opRow);
+    opLay->setContentsMargins(0, 0, 0, 0);
+    m_wmOpacity = new QSlider(Qt::Horizontal, opRow);
+    m_wmOpacity->setRange(10, 100);
+    m_wmOpacity->setValue(initial.watermarkOpacity);
+    m_wmOpacityLabel = new QLabel(opRow);
+    m_wmOpacityLabel->setMinimumWidth(QFontMetrics(font()).horizontalAdvance(QStringLiteral("100%")) + 4);
+    opLay->addWidget(m_wmOpacity, 1);
+    opLay->addWidget(m_wmOpacityLabel);
+    wmForm->addRow(QStringLiteral("不透明度："), opRow);
+    m_wmTime = new QCheckBox(QStringLiteral("附加实时日期时间"), m_wmGroup);
+    m_wmTime->setChecked(initial.watermarkWithTime);
+    wmForm->addRow(QString(), m_wmTime);
+    wmLay->addLayout(wmForm, 1);
+    m_preview = new WatermarkPreview(m_wmGroup);
+    wmLay->addWidget(m_preview, 1, Qt::AlignTop);
+    main->addWidget(m_wmGroup);
+
+    auto *hint = new QLabel(
+        QStringLiteral("快捷键：%1 开始/停止录制，%2 暂停/继续。录制中也可点托盘图标或控制条操作。\n"
+                       "首次录制系统会询问要录哪个屏幕，选择后会记住，之后不再询问。")
+            .arg(recordShortcut.isEmpty() ? QStringLiteral("（未设置）") : recordShortcut,
+                 pauseShortcut.isEmpty() ? QStringLiteral("（未设置）") : pauseShortcut),
+        this);
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QStringLiteral("color: #64748B; font-size: 12px;"));
+    main->addWidget(hint);
+
+    auto *buttons = new QDialogButtonBox(this);
+    auto *startBtn = buttons->addButton(QStringLiteral("● 开始录制"), QDialogButtonBox::AcceptRole);
+    startBtn->setDefault(true);
+    startBtn->setStyleSheet(QStringLiteral("QPushButton { color: white; background: #E11D48; border-radius: 4px; padding: 5px 16px; font-weight: bold; }"
+                                           "QPushButton:hover { background: #BE123C; }"));
+    buttons->addButton(QStringLiteral("取消"), QDialogButtonBox::RejectRole);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        emit startRequested(settings());
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    main->addWidget(buttons);
+
+    auto refresh = [this]() { refreshPreview(); };
+    connect(m_wmGroup, &QGroupBox::toggled, this, refresh);
+    connect(m_wmText, &QLineEdit::textChanged, this, refresh);
+    connect(m_wmPos, &QComboBox::currentIndexChanged, this, refresh);
+    connect(m_wmSize, &QSpinBox::valueChanged, this, refresh);
+    connect(m_wmOpacity, &QSlider::valueChanged, this, refresh);
+    connect(m_wmTime, &QCheckBox::toggled, this, refresh);
+    refreshPreview();
+}
+
+RecorderSettings RecordDialog::settings() const {
+    RecorderSettings s = m_base;
+    s.regionMode = m_regionRadio->isChecked();
+    s.fps = m_fpsCombo->currentData().toInt();
+    s.quality = m_qualityCombo->currentIndex();
+    s.audioMode = m_audioCombo->currentIndex();
+    s.countdown = m_countdownCheck->isChecked();
+    s.showControlBar = m_controlBarCheck->isChecked();
+    s.videoDirectory = m_dirEdit->text().trimmed().isEmpty() ? RecorderSettings::defaultVideoDirectory()
+                                                             : m_dirEdit->text().trimmed();
+    s.watermarkEnabled = m_wmGroup->isChecked();
+    s.watermarkText = m_wmText->text().trimmed();
+    s.watermarkPosition = m_wmPos->currentIndex();
+    s.watermarkFontSize = m_wmSize->value();
+    s.watermarkColor = m_wmColor;
+    s.watermarkOpacity = m_wmOpacity->value();
+    s.watermarkWithTime = m_wmTime->isChecked();
+    return s;
+}
+
+void RecordDialog::refreshPreview() {
+    m_wmOpacityLabel->setText(QStringLiteral("%1%").arg(m_wmOpacity->value()));
+    m_wmColorBtn->setStyleSheet(QStringLiteral("QPushButton { background: %1; border: 1px solid #94A3B8; border-radius: 3px; min-height: 20px; }")
+                                    .arg(m_wmColor.name()));
+    m_preview->setSettings(settings());
+}
+
+void RecordDialog::pickColor() {
+    const QColor c = QColorDialog::getColor(m_wmColor, this, QStringLiteral("水印颜色"));
+    if (c.isValid()) {
+        m_wmColor = c;
+        refreshPreview();
+    }
+}
+
+// ---------------------------------------------------------------- RegionSelector
+
+RegionSelector::RegionSelector(QScreen *screen, const QRect &initialGlobal, QWidget *parent)
+    : QWidget(parent) {
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    setAttribute(Qt::WA_TranslucentBackground, true);
+    setAttribute(Qt::WA_DeleteOnClose, true);
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setCursor(Qt::CrossCursor);
+    QScreen *scr = screen ? screen : QGuiApplication::primaryScreen();
+    if (scr) {
+        setScreen(scr);
+        m_origin = scr->geometry().topLeft();
+        m_dpr = scr->devicePixelRatio();
+        setGeometry(scr->geometry());
+        const QRect local = initialGlobal.translated(-m_origin).intersected(QRect(QPoint(0, 0), scr->geometry().size()));
+        if (local.width() >= 16 && local.height() >= 16) {
+            m_sel = local;
+        }
+    }
+}
+
+void RegionSelector::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    p.fillRect(rect(), QColor(0, 0, 0, 110));
+    if (!m_sel.isEmpty()) {
+        p.fillRect(m_sel, Qt::transparent);
+    }
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    QFont f(QStringLiteral("Noto Sans CJK SC"));
+    f.setPixelSize(15);
+    p.setFont(f);
+    const QString tip = QStringLiteral("拖动框选录制区域 · 框内拖动可移动 · Enter / 双击 开始录制 · Esc / 右键 取消");
+    const QFontMetrics fm(f);
+    const QRect tipRect(width() / 2 - fm.horizontalAdvance(tip) / 2 - 14, 24,
+                        fm.horizontalAdvance(tip) + 28, fm.height() + 14);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(15, 23, 42, 220));
+    p.drawRoundedRect(tipRect, 8, 8);
+    p.setPen(Qt::white);
+    p.drawText(tipRect, Qt::AlignCenter, tip);
+
+    if (m_sel.isEmpty()) {
+        return;
+    }
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(0xE1, 0x1D, 0x48), 2));
+    p.drawRect(QRectF(m_sel).adjusted(-1, -1, 1, 1));
+
+    const QString sizeText = QStringLiteral("%1 × %2").arg(qRound(m_sel.width() * m_dpr) & ~1)
+                                 .arg(qRound(m_sel.height() * m_dpr) & ~1);
+    const QRect badge(m_sel.left(), qMax(0, m_sel.top() - fm.height() - 12),
+                      fm.horizontalAdvance(sizeText) + 16, fm.height() + 8);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0xE1, 0x1D, 0x48));
+    p.drawRoundedRect(badge, 4, 4);
+    p.setPen(Qt::white);
+    p.drawText(badge, Qt::AlignCenter, sizeText);
+}
+
+void RegionSelector::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::RightButton) {
+        cancel();
+        return;
+    }
+    if (event->button() != Qt::LeftButton) {
+        return;
+    }
+    m_pressPos = event->position().toPoint();
+    m_pressSel = m_sel;
+    m_drag = (!m_sel.isEmpty() && m_sel.contains(m_pressPos)) ? Drag::Move : Drag::Create;
+}
+
+void RegionSelector::mouseMoveEvent(QMouseEvent *event) {
+    const QPoint pos = event->position().toPoint();
+    if (m_drag == Drag::Create) {
+        m_sel = QRect(m_pressPos, pos).normalized().intersected(rect());
+        update();
+    } else if (m_drag == Drag::Move) {
+        QRect moved = m_pressSel.translated(pos - m_pressPos);
+        moved.moveLeft(qBound(0, moved.left(), width() - moved.width()));
+        moved.moveTop(qBound(0, moved.top(), height() - moved.height()));
+        m_sel = moved;
+        update();
+    } else {
+        setCursor(!m_sel.isEmpty() && m_sel.contains(pos) ? Qt::SizeAllCursor : Qt::CrossCursor);
+    }
+}
+
+void RegionSelector::mouseReleaseEvent(QMouseEvent *) {
+    if (m_drag == Drag::Create && (m_sel.width() < 16 || m_sel.height() < 16)) {
+        m_sel = m_pressSel;
+        update();
+    }
+    m_drag = Drag::None;
+}
+
+void RegionSelector::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && !m_sel.isEmpty()) {
+        confirm();
+    }
+}
+
+void RegionSelector::keyPressEvent(QKeyEvent *event) {
+    switch (event->key()) {
+    case Qt::Key_Escape:
+        cancel();
+        return;
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        if (!m_sel.isEmpty()) {
+            confirm();
+        }
+        return;
+    default:
+        QWidget::keyPressEvent(event);
+    }
+}
+
+void RegionSelector::confirm() {
+    if (m_done) {
+        return;
+    }
+    m_done = true;
+    const QRect global = m_sel.translated(m_origin);
+    hide();
+    emit regionSelected(global);
+    close();
+}
+
+void RegionSelector::cancel() {
+    if (m_done) {
+        return;
+    }
+    m_done = true;
+    hide();
+    emit cancelled();
+    close();
+}
+
+// ---------------------------------------------------------------- CountdownOverlay
+
+CountdownOverlay::CountdownOverlay(QScreen *screen, int seconds, QWidget *parent)
+    : QWidget(parent), m_remaining(qMax(1, seconds)) {
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                   Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus);
+    setAttribute(Qt::WA_TranslucentBackground, true);
+    setAttribute(Qt::WA_DeleteOnClose, true);
+    setAttribute(Qt::WA_ShowWithoutActivating, true);
+    QScreen *scr = screen ? screen : QGuiApplication::primaryScreen();
+    if (scr) {
+        setScreen(scr);
+        setGeometry(scr->geometry());
+    }
+    m_timer.setInterval(1000);
+    connect(&m_timer, &QTimer::timeout, this, [this]() {
+        if (--m_remaining <= 0) {
+            m_timer.stop();
+            close();
+            return;
+        }
+        update();
+    });
+    m_timer.start();
+}
+
+void CountdownOverlay::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    p.fillRect(rect(), Qt::transparent);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const int d = 180;
+    const QRect circle(width() / 2 - d / 2, height() / 2 - d / 2, d, d);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(15, 23, 42, 200));
+    p.drawEllipse(circle);
+    QFont f(QStringLiteral("Noto Sans CJK SC"));
+    f.setPixelSize(96);
+    f.setBold(true);
+    p.setFont(f);
+    p.setPen(Qt::white);
+    p.drawText(circle, Qt::AlignCenter, QString::number(m_remaining));
+    QFont sf(QStringLiteral("Noto Sans CJK SC"));
+    sf.setPixelSize(16);
+    p.setFont(sf);
+    p.drawText(QRect(0, circle.bottom() + 12, width(), 30), Qt::AlignHCenter | Qt::AlignTop,
+               QStringLiteral("即将开始录制"));
+}
+
+// ---------------------------------------------------------------- RecordControlBar
+
+RecordControlBar::RecordControlBar(std::function<qint64()> elapsedFn, QWidget *parent)
+    : QWidget(parent), m_elapsedFn(std::move(elapsedFn)) {
+    setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    setAttribute(Qt::WA_TranslucentBackground, true);
+    setWindowTitle(QStringLiteral("QShot 录屏控制"));
+
+    auto *lay = new QHBoxLayout(this);
+    lay->setContentsMargins(14, 8, 10, 8);
+    lay->setSpacing(8);
+    m_dot = new QLabel(this);
+    m_dot->setFixedSize(12, 12);
+    m_time = new QLabel(QStringLiteral("00:00:00"), this);
+    QFont tf(QStringLiteral("Noto Sans Mono"));
+    tf.setPixelSize(16);
+    tf.setBold(true);
+    m_time->setFont(tf);
+    m_time->setStyleSheet(QStringLiteral("color: white;"));
+
+    const QString btnCss = QStringLiteral(
+        "QPushButton { color: white; background: rgba(255,255,255,0.12); border: none; border-radius: 5px; padding: 4px 10px; }"
+        "QPushButton:hover { background: rgba(255,255,255,0.25); }");
+    m_pauseBtn = new QPushButton(QStringLiteral("暂停"), this);
+    auto *stopBtn = new QPushButton(QStringLiteral("停止"), this);
+    auto *discardBtn = new QPushButton(QStringLiteral("放弃"), this);
+    auto *hideBtn = new QPushButton(QStringLiteral("隐藏"), this);
+    for (QPushButton *b : {m_pauseBtn, stopBtn, discardBtn, hideBtn}) {
+        b->setStyleSheet(btnCss);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+    }
+    stopBtn->setStyleSheet(btnCss + QStringLiteral("QPushButton { background: #E11D48; } QPushButton:hover { background: #BE123C; }"));
+    hideBtn->setToolTip(QStringLiteral("隐藏控制条，可从托盘图标重新显示"));
+    discardBtn->setToolTip(QStringLiteral("放弃本次录制，不保存文件"));
+
+    lay->addWidget(m_dot);
+    lay->addWidget(m_time);
+    lay->addSpacing(6);
+    lay->addWidget(m_pauseBtn);
+    lay->addWidget(stopBtn);
+    lay->addWidget(discardBtn);
+    lay->addWidget(hideBtn);
+
+    connect(m_pauseBtn, &QPushButton::clicked, this, &RecordControlBar::pauseToggled);
+    connect(stopBtn, &QPushButton::clicked, this, &RecordControlBar::stopClicked);
+    connect(discardBtn, &QPushButton::clicked, this, &RecordControlBar::discardClicked);
+    connect(hideBtn, &QPushButton::clicked, this, &QWidget::hide);
+
+    m_timer.setInterval(500);
+    connect(&m_timer, &QTimer::timeout, this, &RecordControlBar::tick);
+    m_timer.start();
+    tick();
+    adjustSize();
+}
+
+void RecordControlBar::setPaused(bool paused) {
+    m_paused = paused;
+    m_pauseBtn->setText(paused ? QStringLiteral("继续") : QStringLiteral("暂停"));
+    tick();
+}
+
+void RecordControlBar::tick() {
+    m_blink = !m_blink;
+    m_time->setText(formatDuration(m_elapsedFn ? m_elapsedFn() : 0));
+    const QString color = m_paused ? QStringLiteral("#F59E0B")
+                                   : (m_blink ? QStringLiteral("#EF4444") : QStringLiteral("#7F1D1D"));
+    m_dot->setStyleSheet(QStringLiteral("background: %1; border-radius: 6px;").arg(color));
+}
+
+void RecordControlBar::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(15, 23, 42, 235));
+    p.drawRoundedRect(rect(), 10, 10);
+}
+
+void RecordControlBar::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && windowHandle()) {
+        windowHandle()->startSystemMove();
+    }
+}
+
+} // namespace qshot

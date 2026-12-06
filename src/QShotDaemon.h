@@ -3,6 +3,8 @@
 #include "AppConfig.h"
 #include "CaptureOverlay.h"
 #include "PinWindow.h"
+#include "RecordWidgets.h"
+#include "ScreenRecorder.h"
 #include "SettingsDialog.h"
 
 #include <QObject>
@@ -30,6 +32,10 @@ public slots:
     Q_SCRIPTABLE void TriggerFullCapture(const QString &outputPath = QString());
     Q_SCRIPTABLE void TriggerPinClipboard();
     Q_SCRIPTABLE void OpenSettings();
+    Q_SCRIPTABLE void OpenRecorder();
+    Q_SCRIPTABLE void ToggleRecording();
+    Q_SCRIPTABLE void TogglePauseRecording();
+    Q_SCRIPTABLE void StopRecording();
     Q_SCRIPTABLE void Quit();
 
 private:
@@ -39,12 +45,23 @@ private:
     void createPinWindow(const QImage &img, const QRect &logicalRect = {});
     void closeAllPins();
     static QImage readClipboardImageReliable();
+    void beginRecording(const RecorderSettings &settings, const QRect &regionGlobal);
+    void onRecorderStateChanged(ScreenRecorder::State state);
+    void showControlBar();
+    void updateTrayIconForRecording();
 
     AppConfig m_config;
     QSystemTrayIcon *m_trayIcon = nullptr;
     QPointer<CaptureOverlay> m_activeOverlay;
     QPointer<SettingsDialog> m_settingsDialog;
     QVector<QPointer<PinWindow>> m_pinWindows;
+    ScreenRecorder *m_recorder = nullptr;
+    QPointer<RecordDialog> m_recordDialog;
+    QPointer<RegionSelector> m_regionSelector;
+    QPointer<RecordControlBar> m_controlBar;
+    QIcon m_normalTrayIcon;
+    QString m_lastVideoPath;
+    QTimer *m_trayTooltipTimer = nullptr;
 };
 
 } // namespace qshot

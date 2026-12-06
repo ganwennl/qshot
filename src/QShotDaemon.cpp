@@ -7,6 +7,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QMenu>
@@ -47,6 +48,38 @@ QShotDaemon::QShotDaemon(QObject *parent)
         m_config.applyDesktopIntegration();
     }
     ScreenCapturer::ensurePortalScreenshotPermission();
+
+    m_recorder = new ScreenRecorder(this);
+    connect(m_recorder, &ScreenRecorder::stateChanged, this, &QShotDaemon::onRecorderStateChanged);
+    connect(m_recorder, &ScreenRecorder::countdownStarted, this, [](int seconds) {
+        QScreen *scr = QGuiApplication::screenAt(QCursor::pos());
+        auto *overlay = new CountdownOverlay(scr, seconds);
+        overlay->showFullScreen();
+    });
+    connect(m_recorder, &ScreenRecorder::finished, this, [this](const QString &path) {
+        m_lastVideoPath = path;
+        if (m_trayIcon) {
+            m_trayIcon->showMessage(QStringLiteral("录屏已保存"),
+                                    QStringLiteral("%1\n点击此通知打开所在文件夹").arg(path),
+                                    QSystemTrayIcon::Information, 5000);
+        }
+    });
+    connect(m_recorder, &ScreenRecorder::failed, this, [this](const QString &msg) {
+        if (m_trayIcon) {
+            m_trayIcon->showMessage(QStringLiteral("录屏出错"), msg, QSystemTrayIcon::Warning, 8000);
+        }
+    });
+    m_trayTooltipTimer = new QTimer(this);
+    m_trayTooltipTimer->setInterval(1000);
+    connect(m_trayTooltipTimer, &QTimer::timeout, this, [this]() {
+        if (m_trayIcon && m_recorder->isActive()) {
+            m_trayIcon->setToolTip(QStringLiteral("QShot 录屏中 %1%2")
+                                       .arg(formatDuration(m_recorder->elapsedMs()),
+                                            m_recorder->state() == ScreenRecorder::State::Paused
+                                                ? QStringLiteral("（已暂停）") : QString()));
+        }
+    });
+
     setupTrayIcon();
 }
 
@@ -76,16 +109,26 @@ void QShotDaemon::setupTrayIcon() {
     }
     const QIcon fallback = buildMultiSizeSvgIcon();
     const QIcon trayIcon = QIcon::fromTheme(QStringLiteral("qshot"), fallback);
-    m_trayIcon = new QSystemTrayIcon(trayIcon.isNull() ? fallback : trayIcon, this);
+    m_normalTrayIcon = trayIcon.isNull() ? fallback : trayIcon;
+    m_trayIcon = new QSystemTrayIcon(m_normalTrayIcon, this);
     m_trayIcon->setToolTip(QStringLiteral("QShot 轻截 — 截图 (%1)").arg(
         m_config.captureShortcut.isEmpty() ? QStringLiteral("点击截图") : m_config.captureShortcut));
 
     connect(m_trayIcon, &QSystemTrayIcon::activated, this,
             [this](QSystemTrayIcon::ActivationReason reason) {
                 if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
-                    TriggerCapture(0);
+                    if (m_recorder && m_recorder->isActive()) {
+                        showControlBar();
+                    } else {
+                        TriggerCapture(0);
+                    }
                 }
             });
+    connect(m_trayIcon, &QSystemTrayIcon::messageClicked, this, [this]() {
+        if (!m_lastVideoPath.isEmpty() && QFileInfo::exists(m_lastVideoPath)) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_lastVideoPath).absolutePath()));
+        }
+    });
 
     updateTrayMenu();
     m_trayIcon->show();
@@ -116,6 +159,41 @@ void QShotDaemon::updateTrayMenu() {
 
     menu->addSeparator();
 
+    const QString recHint = m_config.recordShortcut.isEmpty()
+        ? QString() : QStringLiteral(" (%1)").arg(m_config.recordShortcut);
+    const QString recPauseHint = m_config.recordPauseShortcut.isEmpty()
+        ? QString() : QStringLiteral(" (%1)").arg(m_config.recordPauseShortcut);
+    const ScreenRecorder::State recState = m_recorder ? m_recorder->state() : ScreenRecorder::State::Idle;
+    if (recState == ScreenRecorder::State::Recording || recState == ScreenRecorder::State::Paused) {
+        auto *actPause = menu->addAction((recState == ScreenRecorder::State::Paused
+                                              ? QStringLiteral("继续录制%1") : QStringLiteral("暂停录制%1"))
+                                             .arg(recPauseHint));
+        connect(actPause, &QAction::triggered, this, &QShotDaemon::TogglePauseRecording);
+        auto *actStop = menu->addAction(QStringLiteral("停止录制并保存%1").arg(recHint));
+        connect(actStop, &QAction::triggered, this, &QShotDaemon::StopRecording);
+        auto *actDiscard = menu->addAction(QStringLiteral("放弃本次录制"));
+        connect(actDiscard, &QAction::triggered, this, [this]() { m_recorder->discard(); });
+        auto *actBar = menu->addAction(QStringLiteral("显示录制控制条"));
+        connect(actBar, &QAction::triggered, this, &QShotDaemon::showControlBar);
+    } else if (recState == ScreenRecorder::State::Finalizing) {
+        menu->addAction(QStringLiteral("正在保存录像..."))->setEnabled(false);
+    } else if (recState == ScreenRecorder::State::Starting) {
+        auto *actCancel = menu->addAction(QStringLiteral("取消录屏"));
+        connect(actCancel, &QAction::triggered, this, [this]() { m_recorder->discard(); });
+    } else {
+        auto *actRec = menu->addAction(QStringLiteral("录屏...%1").arg(recHint));
+        connect(actRec, &QAction::triggered, this, &QShotDaemon::OpenRecorder);
+    }
+    auto *actVideoDir = menu->addAction(QStringLiteral("打开录像保存目录"));
+    connect(actVideoDir, &QAction::triggered, this, [this]() {
+        const QString dir = m_config.recorder.videoDirectory.isEmpty()
+            ? RecorderSettings::defaultVideoDirectory() : m_config.recorder.videoDirectory;
+        QDir().mkpath(dir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+
+    menu->addSeparator();
+
     auto *actDir = menu->addAction(QStringLiteral("打开截图保存目录"));
     connect(actDir, &QAction::triggered, this, [this]() {
         const QString dir = m_config.saveDirectory.isEmpty()
@@ -138,7 +216,9 @@ void QShotDaemon::updateTrayMenu() {
     if (oldMenu) {
         oldMenu->deleteLater();
     }
-    m_trayIcon->setToolTip(QStringLiteral("QShot 轻截 — 区域截图%1").arg(capHint));
+    if (!m_recorder || !m_recorder->isActive()) {
+        m_trayIcon->setToolTip(QStringLiteral("QShot 轻截 — 区域截图%1").arg(capHint));
+    }
 }
 
 void QShotDaemon::TriggerCapture(int delayMs, const QString &activationId) {
@@ -308,7 +388,165 @@ void QShotDaemon::OpenSettings() {
     m_settingsDialog->activateWindow();
 }
 
+void QShotDaemon::OpenRecorder() {
+    if (m_recorder->isActive()) {
+        showControlBar();
+        return;
+    }
+    if (m_recordDialog) {
+        m_recordDialog->raise();
+        m_recordDialog->activateWindow();
+        return;
+    }
+    m_recordDialog = new RecordDialog(m_config.recorder, m_config.recordShortcut, m_config.recordPauseShortcut);
+    m_recordDialog->setAttribute(Qt::WA_DeleteOnClose, true);
+    connect(m_recordDialog, &RecordDialog::startRequested, this, [this](const RecorderSettings &s) {
+        m_config.recorder = s;
+        m_config.save();
+        if (!s.regionMode) {
+            // 等设置窗口关闭、画面刷新后再开始
+            QTimer::singleShot(250, this, [this, s]() { beginRecording(s, QRect()); });
+            return;
+        }
+        QTimer::singleShot(250, this, [this, s]() {
+            QScreen *scr = QGuiApplication::screenAt(QCursor::pos());
+            if (!scr) {
+                scr = QGuiApplication::primaryScreen();
+            }
+            m_regionSelector = new RegionSelector(scr, s.lastRegion);
+            connect(m_regionSelector, &RegionSelector::regionSelected, this, [this, s](const QRect &region) {
+                RecorderSettings updated = s;
+                updated.lastRegion = region;
+                m_config.recorder.lastRegion = region;
+                m_config.save();
+                QTimer::singleShot(150, this, [this, updated, region]() { beginRecording(updated, region); });
+            });
+            m_regionSelector->showFullScreen();
+            m_regionSelector->raise();
+            m_regionSelector->activateWindow();
+        });
+    });
+    m_recordDialog->show();
+    m_recordDialog->raise();
+    m_recordDialog->activateWindow();
+}
+
+void QShotDaemon::beginRecording(const RecorderSettings &settings, const QRect &regionGlobal) {
+    RecordJob job;
+    job.settings = settings;
+    job.regionLogical = regionGlobal;
+    if (!m_recorder->start(job)) {
+        if (m_trayIcon) {
+            m_trayIcon->showMessage(QStringLiteral("录屏"), QStringLiteral("已有录制在进行中"),
+                                    QSystemTrayIcon::Information, 2000);
+        }
+    }
+}
+
+void QShotDaemon::ToggleRecording() {
+    switch (m_recorder->state()) {
+    case ScreenRecorder::State::Idle:
+        OpenRecorder();
+        break;
+    case ScreenRecorder::State::Starting:
+        m_recorder->discard();
+        break;
+    case ScreenRecorder::State::Recording:
+    case ScreenRecorder::State::Paused:
+        m_recorder->stop();
+        break;
+    case ScreenRecorder::State::Finalizing:
+        break;
+    }
+}
+
+void QShotDaemon::TogglePauseRecording() {
+    m_recorder->togglePause();
+}
+
+void QShotDaemon::StopRecording() {
+    m_recorder->stop();
+}
+
+void QShotDaemon::showControlBar() {
+    if (!m_recorder->isActive() || m_recorder->state() == ScreenRecorder::State::Starting ||
+        m_recorder->state() == ScreenRecorder::State::Finalizing) {
+        return;
+    }
+    if (!m_controlBar) {
+        m_controlBar = new RecordControlBar([this]() { return m_recorder->elapsedMs(); });
+        m_controlBar->setAttribute(Qt::WA_DeleteOnClose, true);
+        connect(m_controlBar, &RecordControlBar::pauseToggled, this, &QShotDaemon::TogglePauseRecording);
+        connect(m_controlBar, &RecordControlBar::stopClicked, this, &QShotDaemon::StopRecording);
+        connect(m_controlBar, &RecordControlBar::discardClicked, this, [this]() { m_recorder->discard(); });
+    }
+    m_controlBar->setPaused(m_recorder->state() == ScreenRecorder::State::Paused);
+    m_controlBar->show();
+    m_controlBar->raise();
+}
+
+void QShotDaemon::onRecorderStateChanged(ScreenRecorder::State state) {
+    const bool active = state == ScreenRecorder::State::Recording || state == ScreenRecorder::State::Paused;
+    if (active) {
+        if (m_controlBar) {
+            m_controlBar->setPaused(state == ScreenRecorder::State::Paused);
+        } else if (m_config.recorder.showControlBar) {
+            showControlBar();
+        }
+        m_trayTooltipTimer->start();
+    } else {
+        m_trayTooltipTimer->stop();
+        if (m_controlBar && state != ScreenRecorder::State::Starting) {
+            m_controlBar->close();
+        }
+    }
+    updateTrayIconForRecording();
+    updateTrayMenu();
+    if (m_trayIcon && state == ScreenRecorder::State::Finalizing) {
+        m_trayIcon->setToolTip(QStringLiteral("QShot 正在保存录像..."));
+    }
+}
+
+void QShotDaemon::updateTrayIconForRecording() {
+    if (!m_trayIcon) {
+        return;
+    }
+    const ScreenRecorder::State st = m_recorder->state();
+    if (st != ScreenRecorder::State::Recording && st != ScreenRecorder::State::Paused) {
+        m_trayIcon->setIcon(m_normalTrayIcon);
+        return;
+    }
+    QIcon icon;
+    for (int px : {16, 22, 24, 32, 48, 64}) {
+        QPixmap pm = m_normalTrayIcon.pixmap(px, px);
+        if (pm.isNull()) {
+            pm = QPixmap(px, px);
+            pm.fill(Qt::transparent);
+        }
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const qreal d = px * 0.5;
+        const QRectF dot(px - d, px - d, d, d);
+        p.setPen(QPen(Qt::white, qMax(1.0, px / 16.0)));
+        p.setBrush(st == ScreenRecorder::State::Paused ? QColor(0xF5, 0x9E, 0x0B) : QColor(0xEF, 0x44, 0x44));
+        p.drawEllipse(dot.adjusted(0.5, 0.5, -0.5, -0.5));
+        p.end();
+        icon.addPixmap(pm);
+    }
+    m_trayIcon->setIcon(icon);
+}
+
 void QShotDaemon::Quit() {
+    if (m_recorder && m_recorder->isActive()) {
+        m_recorder->stop();
+        // 等待保存完成后再退出
+        connect(m_recorder, &ScreenRecorder::stateChanged, this, [](ScreenRecorder::State st) {
+            if (st == ScreenRecorder::State::Idle) {
+                QCoreApplication::quit();
+            }
+        });
+        return;
+    }
     closeAllPins();
     if (m_activeOverlay) {
         m_activeOverlay->close();

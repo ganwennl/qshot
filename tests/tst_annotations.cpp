@@ -1,6 +1,14 @@
 #include "AnnotationModel.h"
 #include "AppConfig.h"
 #include "CaptureOverlay.h"
+#include "ScreenRecorder.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 
 #include <QElapsedTimer>
 #include <QImage>
@@ -28,6 +36,149 @@ private slots:
                  QStringLiteral("Ctrl+Alt+A"));
         QCOMPARE(AppConfig::gnomeShortcutToQt(QStringLiteral("F3")),
                  QStringLiteral("F3"));
+        QCOMPARE(AppConfig::qtShortcutToGnome(QStringLiteral("Ctrl+Alt+Space")),
+                 QStringLiteral("<Control><Alt>space"));
+        QCOMPARE(AppConfig::gnomeShortcutToQt(QStringLiteral("<Control><Alt>space")),
+                 QStringLiteral("Ctrl+Alt+Space"));
+    }
+
+    void testRecorderPipelineArgs() {
+        // 奇数坐标/尺寸的选区要对齐到偶数
+        QCOMPARE(ScreenRecorder::alignCropRect(QRect(101, 51, 641, 361), QSize(3840, 2160)),
+                 QRect(100, 50, 642, 362));
+        QCOMPARE(ScreenRecorder::alignCropRect(QRect(3800, 2100, 200, 200), QSize(3840, 2160)),
+                 QRect(3800, 2100, 40, 60));
+        QVERIFY(ScreenRecorder::alignCropRect(QRect(0, 0, 4, 4), QSize(100, 100)).isEmpty());
+        QCOMPARE(ScreenRecorder::sanitizeOverlayText(QStringLiteral(" 引\"号\\x\n ")),
+                 QStringLiteral("引\uFF02号\uFF3Cx"));
+
+        PipelineRequest req;
+        req.videoSource = {QStringLiteral("videotestsrc")};
+        req.sourceSize = QSize(3840, 2160);
+        req.cropPhysical = QRect(100, 50, 1920, 1080);
+        req.settings.fps = 60;
+        req.settings.audioMode = RecorderSettings::AudioBoth;
+        req.settings.watermarkEnabled = true;
+        req.settings.watermarkText = QStringLiteral("仅供 内部");
+        req.settings.watermarkWithTime = true;
+        req.settings.watermarkPosition = RecorderSettings::TopLeft;
+        req.segmentPath = QStringLiteral("/tmp/a b/seg.mkv");
+        QSize out;
+        const QStringList args = ScreenRecorder::buildPipelineArgs(req, &out);
+        QCOMPARE(out, QSize(1920, 1080));
+        QVERIFY(args.contains(QStringLiteral("left=100")));
+        QVERIFY(args.contains(QStringLiteral("right=1820")));
+        QVERIFY(args.contains(QStringLiteral("bottom=1030")));
+        QVERIFY(args.contains(QStringLiteral("video/x-raw,framerate=60/1")));
+        QVERIFY(args.contains(QStringLiteral("clockoverlay")));
+        QVERIFY(args.contains(QStringLiteral("text=\"仅供 内部\"")));
+        QVERIFY(args.contains(QStringLiteral("halignment=left")));
+        QVERIFY(args.contains(QStringLiteral("audiomixer")));
+        QVERIFY(args.contains(QStringLiteral("device=@DEFAULT_MONITOR@")));
+        QVERIFY(args.contains(QStringLiteral("location=\"/tmp/a b/seg.mkv\"")));
+
+        req.settings.audioMode = RecorderSettings::AudioNone;
+        req.settings.watermarkEnabled = false;
+        req.cropPhysical = QRect();
+        const QStringList plain = ScreenRecorder::buildPipelineArgs(req, &out);
+        QCOMPARE(out, QSize(3840, 2160));
+        QVERIFY(!plain.contains(QStringLiteral("videocrop")));
+        QVERIFY(!plain.contains(QStringLiteral("textoverlay")));
+        QVERIFY(!plain.contains(QStringLiteral("clockoverlay")));
+        QVERIFY(!plain.contains(QStringLiteral("avenc_aac")));
+    }
+
+    void testRecorderPauseResumeEndToEnd() {
+        if (QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0")).isEmpty() ||
+            QStandardPaths::findExecutable(QStringLiteral("ffprobe")).isEmpty()) {
+            QSKIP("需要 gst-launch-1.0 与 ffprobe");
+        }
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        RecordJob job;
+        job.settings.fps = 30;
+        job.settings.countdown = false;
+        job.settings.watermarkEnabled = true;
+        job.settings.watermarkText = QStringLiteral("QShot 测试 \"水印\"");
+        job.settings.watermarkWithTime = true;
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"),
+                               QStringLiteral("pattern=ball"), QStringLiteral("!"),
+                               QStringLiteral("video/x-raw,width=640,height=360,framerate=30/1")};
+        job.testVideoSize = QSize(640, 360);
+        job.testAudioSource = {QStringLiteral("audiotestsrc"), QStringLiteral("is-live=true")};
+        job.regionLogical = QRect(11, 11, 401, 301); // 测试源下按物理像素裁剪
+        job.outputPath = dir.filePath(QStringLiteral("录屏 测试.mp4"));
+
+        ScreenRecorder rec;
+        QSignalSpy finishedSpy(&rec, &ScreenRecorder::finished);
+        QSignalSpy failedSpy(&rec, &ScreenRecorder::failed);
+        QVERIFY(rec.start(job));
+        QTRY_COMPARE_WITH_TIMEOUT(rec.state(), ScreenRecorder::State::Recording, 3000);
+        QTest::qWait(1600);
+        rec.pause();
+        QCOMPARE(rec.state(), ScreenRecorder::State::Paused);
+        const qint64 atPause = rec.elapsedMs();
+        QTest::qWait(1200);
+        QCOMPARE(rec.elapsedMs(), atPause); // 暂停期间不计时
+        rec.resume();
+        QCOMPARE(rec.state(), ScreenRecorder::State::Recording);
+        QTest::qWait(1600);
+        rec.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() == 1 || failedSpy.count() > 0, 20000);
+        QVERIFY2(failedSpy.isEmpty(), failedSpy.isEmpty() ? "" : qPrintable(failedSpy.first().first().toString()));
+        QCOMPARE(rec.state(), ScreenRecorder::State::Idle);
+        QCOMPARE(finishedSpy.first().first().toString(), job.outputPath);
+
+        QProcess probe;
+        probe.start(QStringLiteral("ffprobe"),
+                    {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-print_format"), QStringLiteral("json"),
+                     QStringLiteral("-show_format"), QStringLiteral("-show_streams"), job.outputPath});
+        QVERIFY(probe.waitForFinished(10000));
+        const QJsonObject info = QJsonDocument::fromJson(probe.readAllStandardOutput()).object();
+        const double duration = info.value(QStringLiteral("format")).toObject()
+                                    .value(QStringLiteral("duration")).toString().toDouble();
+        qInfo() << "recorded duration" << duration << "elapsed" << rec.elapsedMs();
+        // 两段各约 1.6 秒，暂停的 1.2 秒不应计入
+        QVERIFY2(duration > 2.4 && duration < 3.9, qPrintable(QString::number(duration)));
+        bool hasVideo = false;
+        bool hasAudio = false;
+        for (const QJsonValue &v : info.value(QStringLiteral("streams")).toArray()) {
+            const QJsonObject st = v.toObject();
+            if (st.value(QStringLiteral("codec_name")).toString() == QLatin1String("h264")) {
+                hasVideo = true;
+                QCOMPARE(st.value(QStringLiteral("width")).toInt(), 402);
+                QCOMPARE(st.value(QStringLiteral("height")).toInt(), 302);
+            }
+            if (st.value(QStringLiteral("codec_name")).toString() == QLatin1String("aac")) {
+                hasAudio = true;
+            }
+        }
+        QVERIFY(hasVideo);
+        QVERIFY(hasAudio);
+    }
+
+    void testRecorderDiscard() {
+        if (QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0")).isEmpty()) {
+            QSKIP("需要 gst-launch-1.0");
+        }
+        QTemporaryDir dir;
+        RecordJob job;
+        job.settings.countdown = false;
+        job.testVideoSource = {QStringLiteral("videotestsrc"), QStringLiteral("is-live=true"), QStringLiteral("!"),
+                               QStringLiteral("video/x-raw,width=320,height=240,framerate=30/1")};
+        job.testVideoSize = QSize(320, 240);
+        job.outputPath = dir.filePath(QStringLiteral("discard.mp4"));
+        ScreenRecorder rec;
+        QSignalSpy cancelledSpy(&rec, &ScreenRecorder::cancelled);
+        QVERIFY(rec.start(job));
+        QTRY_COMPARE_WITH_TIMEOUT(rec.state(), ScreenRecorder::State::Recording, 3000);
+        QTest::qWait(600);
+        rec.discard();
+        QCOMPARE(rec.state(), ScreenRecorder::State::Idle);
+        QCOMPARE(cancelledSpy.count(), 1);
+        QTest::qWait(500);
+        QVERIFY(!QFile::exists(job.outputPath));
     }
 
     void testFractionalHiDpiCropAndAnnotations() {
