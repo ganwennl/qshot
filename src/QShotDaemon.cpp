@@ -46,6 +46,7 @@ QShotDaemon::QShotDaemon(QObject *parent)
         m_config.save();
         m_config.applyDesktopIntegration();
     }
+    ScreenCapturer::ensurePortalScreenshotPermission();
     setupTrayIcon();
 }
 
@@ -166,7 +167,7 @@ void QShotDaemon::executeInteractiveCapture() {
     if (desktop.image.isNull()) {
         if (m_trayIcon) {
             m_trayIcon->showMessage(QStringLiteral("QShot 截图失败"),
-                                    QStringLiteral("未能通过系统桌面门户获取屏幕图像"),
+                                    QStringLiteral("系统截图门户拒绝了请求，请在 设置→隐私→截图 中允许 QShot 后重试"),
                                     QSystemTrayIcon::Warning, 2500);
         }
         return;

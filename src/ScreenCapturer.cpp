@@ -23,6 +23,30 @@ namespace qshot {
 ScreenCapturer::ScreenCapturer(QObject *parent)
     : QObject(parent) {}
 
+void ScreenCapturer::ensurePortalScreenshotPermission() {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        return;
+    }
+    QDBusInterface store(QStringLiteral("org.freedesktop.impl.portal.PermissionStore"),
+                         QStringLiteral("/org/freedesktop/impl/portal/PermissionStore"),
+                         QStringLiteral("org.freedesktop.impl.portal.PermissionStore"),
+                         bus);
+    if (!store.isValid()) {
+        return;
+    }
+    const QString table = QStringLiteral("screenshot");
+    for (const QString &appId : {QStringLiteral("qshot"), QString()}) {
+        const QDBusReply<QStringList> current =
+            store.call(QStringLiteral("GetPermission"), table, table, appId);
+        if (current.isValid() && !current.value().isEmpty()) {
+            continue; // 已有 yes/no，尊重现有选择
+        }
+        store.call(QStringLiteral("SetPermission"), table, true, table, appId,
+                   QStringList{QStringLiteral("yes")});
+    }
+}
+
 CapturedDesktop ScreenCapturer::captureAll(bool includeWindows) {
     CapturedDesktop out;
 
