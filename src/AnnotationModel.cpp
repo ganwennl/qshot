@@ -3,6 +3,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QtMath>
+#include <QRandomGenerator>
 #include <algorithm>
 
 namespace qshot {
@@ -60,28 +61,45 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
     const int w = img.width();
     const int h = img.height();
     const int b = qMax(2, physicalBlock);
+    // Anti-recovery hardening: a fixed grid of exact block averages is a deterministic
+    // function of the hidden text, so it can be matched by brute force (Depix-style) or
+    // reversed by ML models. A random grid offset plus per-block random noise breaks that
+    // mapping; the noise is too strong to average away and is never stored anywhere.
+    QRandomGenerator *rng = QRandomGenerator::global();
+    const int offX = int(rng->bounded(b));
+    const int offY = int(rng->bounded(b));
+    constexpr int kNoise = 18;
 
-    for (int by = 0; by < h; by += b) {
+    for (int by = -offY; by < h; by += b) {
+        const int yStart = qMax(0, by);
         const int yEnd = qMin(h, by + b);
-        for (int bx = 0; bx < w; bx += b) {
+        for (int bx = -offX; bx < w; bx += b) {
+            const int xStart = qMax(0, bx);
             const int xEnd = qMin(w, bx + b);
             quint32 sumR = 0, sumG = 0, sumB = 0;
-            const quint32 count = quint32((yEnd - by) * (xEnd - bx));
-            for (int y = by; y < yEnd; ++y) {
+            const quint32 count = quint32((yEnd - yStart) * (xEnd - xStart));
+            for (int y = yStart; y < yEnd; ++y) {
                 const QRgb *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
-                for (int x = bx; x < xEnd; ++x) {
+                for (int x = xStart; x < xEnd; ++x) {
                     const QRgb px = line[x];
                     sumR += qRed(px);
                     sumG += qGreen(px);
                     sumB += qBlue(px);
                 }
             }
-            const QRgb avg = count > 0
-                ? qRgb(int(sumR / count), int(sumG / count), int(sumB / count))
-                : qRgb(0, 0, 0);
-            for (int y = by; y < yEnd; ++y) {
+            if (count == 0) {
+                continue;
+            }
+            // Same luminance shift on all channels keeps the hue; small per-channel jitter on top.
+            const int shift = int(rng->bounded(2 * kNoise + 1)) - kNoise;
+            auto jitter = [&](quint32 sum) {
+                const int v = int(sum / count) + shift + int(rng->bounded(7)) - 3;
+                return qBound(0, v, 255);
+            };
+            const QRgb avg = qRgb(jitter(sumR), jitter(sumG), jitter(sumB));
+            for (int y = yStart; y < yEnd; ++y) {
                 QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-                std::fill(line + bx, line + xEnd, avg);
+                std::fill(line + xStart, line + xEnd, avg);
             }
         }
     }
@@ -106,7 +124,7 @@ qreal AnnotationItem::fontSizePt() const {
 }
 
 int AnnotationItem::mosaicBlockLogical() const {
-    static const int kBlocks[3] = {7, 13, 21};
+    static const int kBlocks[3] = {10, 16, 24};
     return kBlocks[qBound(0, sizePreset, 2)];
 }
 
