@@ -5,6 +5,7 @@
 #include <QtMath>
 #include <QRandomGenerator>
 #include <algorithm>
+#include <cmath>
 
 namespace qshot {
 
@@ -51,7 +52,7 @@ qreal distancePointToSegment(const QPointF &p, const QPointF &a, const QPointF &
     return QLineF(p, proj).length();
 }
 
-QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
+QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock, int physicalWindow) {
     if (src.isNull() || physicalBlock <= 1) {
         return src;
     }
@@ -61,45 +62,86 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock) {
     const int w = img.width();
     const int h = img.height();
     const int b = qMax(2, physicalBlock);
-    // Anti-recovery hardening: a fixed grid of exact block averages is a deterministic
-    // function of the hidden text, so it can be matched by brute force (Depix-style) or
-    // reversed by ML models. A random grid offset plus per-block random noise breaks that
-    // mapping; the noise is too strong to average away and is never stored anywhere.
+    // Irreversible mosaic. Plain pixelation (exact per-block averages on a fixed grid) is a
+    // deterministic function of the hidden text, so it can be brute-forced (Depix-style) or
+    // reversed by ML models. Here a block's colour never comes from its own pixels:
+    //  1. the grid gets a random offset;
+    //  2. each block takes the mean of a large window (>= ~64 logical px, wider than several
+    //     characters and lines), which wipes out glyph-level detail;
+    //  3. that mean is quantised to coarse steps, so tiny residual differences vanish;
+    //  4. strong random noise is added per block and never stored.
+    // The output carries at most the coarse background tone of the area, not the content.
     QRandomGenerator *rng = QRandomGenerator::global();
     const int offX = int(rng->bounded(b));
     const int offY = int(rng->bounded(b));
+    const int cols = (w + offX + b - 1) / b;
+    const int rows = (h + offY + b - 1) / b;
+    const int radius = qMax(1, int(std::ceil((qreal(qMax(physicalWindow, b)) / b - 1.0) / 2.0)));
+    constexpr int kQuant = 24;
     constexpr int kNoise = 18;
 
-    for (int by = -offY; by < h; by += b) {
-        const int yStart = qMax(0, by);
-        const int yEnd = qMin(h, by + b);
-        for (int bx = -offX; bx < w; bx += b) {
-            const int xStart = qMax(0, bx);
-            const int xEnd = qMin(w, bx + b);
-            quint32 sumR = 0, sumG = 0, sumB = 0;
-            const quint32 count = quint32((yEnd - yStart) * (xEnd - xStart));
+    // Per-block sums (summed-area table over the block grid for fast window means).
+    const int gw = cols + 1;
+    QVector<quint64> satR(gw * (rows + 1), 0), satG(satR.size(), 0), satB(satR.size(), 0),
+        satN(satR.size(), 0);
+    for (int r = 0; r < rows; ++r) {
+        const int yStart = qMax(0, r * b - offY);
+        const int yEnd = qMin(h, (r + 1) * b - offY);
+        quint64 rowR = 0, rowG = 0, rowB = 0, rowN = 0;
+        for (int c = 0; c < cols; ++c) {
+            const int xStart = qMax(0, c * b - offX);
+            const int xEnd = qMin(w, (c + 1) * b - offX);
             for (int y = yStart; y < yEnd; ++y) {
                 const QRgb *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
                 for (int x = xStart; x < xEnd; ++x) {
-                    const QRgb px = line[x];
-                    sumR += qRed(px);
-                    sumG += qGreen(px);
-                    sumB += qBlue(px);
+                    rowR += qRed(line[x]);
+                    rowG += qGreen(line[x]);
+                    rowB += qBlue(line[x]);
                 }
             }
-            if (count == 0) {
+            rowN += quint64(qMax(0, yEnd - yStart) * qMax(0, xEnd - xStart));
+            const int i = (r + 1) * gw + (c + 1);
+            const int up = r * gw + (c + 1);
+            satR[i] = satR[up] + rowR;
+            satG[i] = satG[up] + rowG;
+            satB[i] = satB[up] + rowB;
+            satN[i] = satN[up] + rowN;
+        }
+    }
+    auto rect = [&](const QVector<quint64> &t, int r0, int c0, int r1, int c1) {
+        return t[r1 * gw + c1] - t[r0 * gw + c1] - t[r1 * gw + c0] + t[r0 * gw + c0];
+    };
+
+    for (int r = 0; r < rows; ++r) {
+        const int yStart = qMax(0, r * b - offY);
+        const int yEnd = qMin(h, (r + 1) * b - offY);
+        if (yEnd <= yStart) {
+            continue;
+        }
+        const int r0 = qMax(0, r - radius), r1 = qMin(rows, r + radius + 1);
+        for (int c = 0; c < cols; ++c) {
+            const int xStart = qMax(0, c * b - offX);
+            const int xEnd = qMin(w, (c + 1) * b - offX);
+            if (xEnd <= xStart) {
                 continue;
             }
-            // Same luminance shift on all channels keeps the hue; small per-channel jitter on top.
+            const int c0 = qMax(0, c - radius), c1 = qMin(cols, c + radius + 1);
+            const quint64 n = rect(satN, r0, c0, r1, c1);
+            if (n == 0) {
+                continue;
+            }
             const int shift = int(rng->bounded(2 * kNoise + 1)) - kNoise;
-            auto jitter = [&](quint32 sum) {
-                const int v = int(sum / count) + shift + int(rng->bounded(7)) - 3;
-                return qBound(0, v, 255);
+            auto tone = [&](quint64 sum) {
+                const int mean = int(sum / n);
+                const int q = qMin(255, (mean + kQuant / 2) / kQuant * kQuant);
+                return qBound(0, q + shift + int(rng->bounded(7)) - 3, 255);
             };
-            const QRgb avg = qRgb(jitter(sumR), jitter(sumG), jitter(sumB));
+            const QRgb color = qRgb(tone(rect(satR, r0, c0, r1, c1)),
+                                    tone(rect(satG, r0, c0, r1, c1)),
+                                    tone(rect(satB, r0, c0, r1, c1)));
             for (int y = yStart; y < yEnd; ++y) {
                 QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-                std::fill(line + xStart, line + xEnd, avg);
+                std::fill(line + xStart, line + xEnd, color);
             }
         }
     }
@@ -440,7 +482,7 @@ const QImage &AnnotationModel::pixelatedImageForBlock(int logicalBlockSize) cons
         : 1.0;
     const int physBlock = qMax(3, qRound(logicalBlockSize * sx));
     auto inserted = m_mosaicCache.insert(
-        logicalBlockSize, createPixelatedPhysicalImage(m_basePhysicalImage, physBlock));
+        logicalBlockSize, createPixelatedPhysicalImage(m_basePhysicalImage, physBlock, qRound(64.0 * sx)));
     return inserted.value();
 }
 

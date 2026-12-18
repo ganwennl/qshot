@@ -1,3 +1,4 @@
+#include <cmath>
 #include "AnnotationModel.h"
 #include "AppConfig.h"
 #include "CaptureOverlay.h"
@@ -702,6 +703,61 @@ private slots:
         // Outside the mosaic box (10, 10), original sharp black pixel remains untouched
         QCOMPARE(exported.pixelColor(10, 10).red(), 0);
         QCOMPARE(exported.pixelColor(11, 10).red(), 255);
+    }
+
+    static QImage mosaicOnce(const QImage &base) {
+        AnnotationModel model;
+        model.setBaseImage(base, QSizeF(base.width(), base.height()));
+        AnnotationItem mosaic;
+        mosaic.type = ToolType::Mosaic;
+        mosaic.sizePreset = 0;
+        mosaic.mosaicIsRect = true;
+        mosaic.start = QPointF(0, 0);
+        mosaic.end = QPointF(base.width(), base.height());
+        model.addItem(mosaic);
+        return model.exportSelection(QRectF(0, 0, base.width(), base.height()));
+    }
+
+    void testMosaicIsNotReversible() {
+        // Two different "texts" with identical ink amount at the same spot.
+        auto makeText = [](bool variantB) {
+            QImage img(160, 160, QImage::Format_RGB32);
+            img.fill(Qt::white);
+            for (int y = 70; y < 84; ++y) {
+                for (int x = 50; x < 110; ++x) {
+                    const bool ink = variantB ? (((x / 3) + (y / 2)) % 2 == 0)
+                                              : (((x / 2) + (y / 3)) % 2 == 0);
+                    if (ink) {
+                        img.setPixelColor(x, y, Qt::black);
+                    }
+                }
+            }
+            return img;
+        };
+        const QImage a = makeText(false);
+        const QImage b = makeText(true);
+
+        // Same input twice must not give the same pixels (no deterministic mapping to match).
+        QVERIFY(mosaicOnce(a) != mosaicOnce(a));
+
+        // Averaged over many runs, the two texts must be indistinguishable everywhere.
+        constexpr int kRuns = 120;
+        QVector<double> sumA(160 * 160, 0.0), sumB(160 * 160, 0.0);
+        for (int i = 0; i < kRuns; ++i) {
+            const QImage ma = mosaicOnce(a);
+            const QImage mb = mosaicOnce(b);
+            for (int y = 0; y < 160; ++y) {
+                for (int x = 0; x < 160; ++x) {
+                    sumA[y * 160 + x] += qGray(ma.pixel(x, y));
+                    sumB[y * 160 + x] += qGray(mb.pixel(x, y));
+                }
+            }
+        }
+        double maxDiff = 0.0;
+        for (int i = 0; i < sumA.size(); ++i) {
+            maxDiff = qMax(maxDiff, std::abs(sumA[i] - sumB[i]) / kRuns);
+        }
+        QVERIFY2(maxDiff < 6.0, qPrintable(QStringLiteral("texts distinguishable: %1").arg(maxDiff)));
     }
 
     void testOverlay4KDragFrameBudget() {
