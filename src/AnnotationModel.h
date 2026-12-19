@@ -27,11 +27,19 @@ enum class ToolType {
     Text
 };
 
+// Mosaic size is a slider (0..kMosaicSizeLevels-1, brush 20..400 logical px); other tools
+// keep 3 presets.
+constexpr int kMosaicSizeLevels = 30;
+constexpr int kMosaicDefaultLevel = 12;
+inline int maxSizePresetFor(ToolType type) {
+    return type == ToolType::Mosaic ? kMosaicSizeLevels - 1 : 2;
+}
+
 struct AnnotationItem {
     int id = 0;
     ToolType type = ToolType::None;
     QColor color = QColor(0xFF, 0x3B, 0x30);
-    int sizePreset = 1; // 0 = Small, 1 = Medium, 2 = Large
+    int sizePreset = 1; // 0 = Small, 1 = Medium, 2 = Large (Mosaic: slider level 0..29)
     bool filled = false;
 
     QPointF start;

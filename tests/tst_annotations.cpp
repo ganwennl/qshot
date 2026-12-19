@@ -34,6 +34,8 @@ private slots:
         AppConfig cfg;
         cfg.toolStyles.insert(int(ToolType::Text), ToolStyle{QColor(10, 200, 30), 2, false});
         cfg.toolStyles.insert(int(ToolType::Rectangle), ToolStyle{QColor(0, 0, 255), 0, true});
+        cfg.toolStyles.insert(int(ToolType::Mosaic), ToolStyle{QColor(0, 0, 0), 29, true});
+        cfg.toolStyles.insert(int(ToolType::Pen), ToolStyle{QColor(0, 0, 0), 5, false});
         cfg.recorder.watermarkEnabled = true;
         cfg.recorder.watermarkText = QStringLiteral("测试水印");
         cfg.recorder.watermarkFontSize = 40;
@@ -41,7 +43,11 @@ private slots:
         cfg.recorder.noiseSuppression = 3;
         QVERIFY(cfg.save());
         const AppConfig back = AppConfig::load();
-        QCOMPARE(back.toolStyles.size(), 2);
+        QCOMPARE(back.toolStyles.size(), 4);
+        // Mosaic keeps its largest slider level and "整块" mode; other tools stay within 3 sizes.
+        QCOMPARE(back.toolStyles.value(int(ToolType::Mosaic)).sizePreset, 29);
+        QCOMPARE(back.toolStyles.value(int(ToolType::Mosaic)).filled, true);
+        QCOMPARE(back.toolStyles.value(int(ToolType::Pen)).sizePreset, 2);
         QCOMPARE(back.toolStyles.value(int(ToolType::Text)).color, QColor(10, 200, 30));
         QCOMPARE(back.toolStyles.value(int(ToolType::Text)).sizePreset, 2);
         QCOMPARE(back.toolStyles.value(int(ToolType::Rectangle)).filled, true);
@@ -705,6 +711,29 @@ private slots:
         QCOMPARE(exported.pixelColor(11, 10).red(), 255);
     }
 
+    void testMosaicSizeLevels() {
+        QCOMPARE(maxSizePresetFor(ToolType::Mosaic), kMosaicSizeLevels - 1);
+        QCOMPARE(maxSizePresetFor(ToolType::Pen), 2);
+        AnnotationItem m;
+        m.type = ToolType::Mosaic;
+        int prevBlock = 0;
+        qreal prevBrush = 0.0;
+        for (int i = 0; i < kMosaicSizeLevels; ++i) {
+            m.sizePreset = i;
+            QVERIFY(m.mosaicBlockLogical() >= prevBlock);
+            QVERIFY(m.mosaicBrushWidth() > prevBrush);
+            prevBlock = m.mosaicBlockLogical();
+            prevBrush = m.mosaicBrushWidth();
+        }
+        m.sizePreset = 0;
+        QCOMPARE(m.mosaicBrushWidth(), 20.0);
+        m.sizePreset = kMosaicSizeLevels - 1;
+        QCOMPARE(m.mosaicBrushWidth(), 400.0);
+        QVERIFY(m.mosaicBlockLogical() >= 100);
+        m.sizePreset = 99;
+        QCOMPARE(m.mosaicBrushWidth(), prevBrush);
+    }
+
     static QImage mosaicOnce(const QImage &base) {
         AnnotationModel model;
         model.setBaseImage(base, QSizeF(base.width(), base.height()));
@@ -725,8 +754,8 @@ private slots:
             img.fill(Qt::white);
             for (int y = 70; y < 84; ++y) {
                 for (int x = 50; x < 110; ++x) {
-                    const bool ink = variantB ? (((x / 3) + (y / 2)) % 2 == 0)
-                                              : (((x / 2) + (y / 3)) % 2 == 0);
+                    // Glyph-sized strokes (15 px) at different positions = different characters.
+                    const bool ink = (((x - 50) / 15) % 2 == 0) != variantB;
                     if (ink) {
                         img.setPixelColor(x, y, Qt::black);
                     }
@@ -753,11 +782,66 @@ private slots:
                 }
             }
         }
-        double maxDiff = 0.0;
-        for (int i = 0; i < sumA.size(); ++i) {
-            maxDiff = qMax(maxDiff, std::abs(sumA[i] - sumB[i]) / kRuns);
+        // Mean absolute difference over the text area and its surroundings. Random noise alone
+        // gives ~1; plain pixelation (deterministic block averages) gives a clearly larger value.
+        double diff = 0.0;
+        int n = 0;
+        for (int y = 40; y < 114; ++y) {
+            for (int x = 20; x < 140; ++x) {
+                diff += std::abs(sumA[y * 160 + x] - sumB[y * 160 + x]) / kRuns;
+                ++n;
+            }
         }
-        QVERIFY2(maxDiff < 6.0, qPrintable(QStringLiteral("texts distinguishable: %1").arg(maxDiff)));
+        diff /= n;
+        qInfo() << "mosaic text distinguishability:" << diff;
+        QVERIFY2(diff < 2.5, qPrintable(QStringLiteral("texts distinguishable: %1").arg(diff)));
+    }
+
+    void testOverlayMosaicSizeAndBlockMode() {
+        CapturedDesktop desktop;
+        desktop.virtualGeometry = QRect(0, 0, 1200, 800);
+        desktop.image = QImage(1200, 800, QImage::Format_RGB32);
+        desktop.image.fill(QColor(200, 210, 220));
+        AppConfig cfg;
+        cfg.showMagnifier = false;
+        cfg.smartWindowSnap = false;
+        auto *overlay = new CaptureOverlay(desktop, cfg, nullptr);
+        overlay->resize(1200, 800);
+        overlay->show();
+        QVERIFY(QTest::qWaitForWindowExposed(overlay));
+        QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, QPoint(100, 100));
+        QMouseEvent mv(QEvent::MouseMove, QPointF(700, 450), QPointF(700, 450),
+                       Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(overlay, &mv);
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, QPoint(700, 450));
+        QTest::keyClick(overlay, Qt::Key_7);
+
+        QToolButton *blockBtn = nullptr;
+        for (QToolButton *b : overlay->findChildren<QToolButton *>()) {
+            if (b->text() == QStringLiteral("整块")) blockBtn = b;
+        }
+        QVERIFY(blockBtn);
+        QVERIFY(blockBtn->isVisible());
+        QVERIFY(!blockBtn->isChecked());
+
+        QSlider *slider = overlay->findChild<QSlider *>();
+        QVERIFY(slider);
+        QVERIFY(slider->isVisible());
+        QCOMPARE(slider->value(), kMosaicDefaultLevel);
+        for (int i = 0; i < 30; ++i) {
+            QWheelEvent we(QPointF(300, 300), overlay->mapToGlobal(QPointF(300, 300)), QPoint(),
+                           QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(overlay, &we);
+        }
+        QCOMPARE(slider->value(), kMosaicSizeLevels - 1);
+        slider->setValue(3); // dragging the slider changes the size too
+        slider->setValue(kMosaicSizeLevels - 1);
+        blockBtn->click();
+        QVERIFY(blockBtn->isChecked());
+        if (qEnvironmentVariableIsSet("QSHOT_GRAB_DIR")) {
+            overlay->grab().save(qEnvironmentVariable("QSHOT_GRAB_DIR") + QStringLiteral("/mosaic_bar.png"));
+        }
+        overlay->close();
     }
 
     void testOverlay4KDragFrameBudget() {

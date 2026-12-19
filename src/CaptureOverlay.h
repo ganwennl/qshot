@@ -5,6 +5,8 @@
 #include "ScreenCapturer.h"
 
 #include <QColor>
+#include <QLabel>
+#include <QSlider>
 #include <QFont>
 #include <QImage>
 #include <QPixmap>
@@ -83,6 +85,8 @@ private:
     QRect currentPreviewDirtyRect() const;
     QRect currentSelectedItemDirtyRect() const;
     QRect currentMosaicCursorDirtyRect() const;
+    ToolType styleTargetTool() const;
+    bool mosaicRectMode(Qt::KeyboardModifiers mods) const;
 
     void setupToolbarUi();
     void setupInlineTextEditor();
@@ -177,6 +181,10 @@ private:
     QToolButton *m_undoBtn = nullptr;
     QToolButton *m_redoBtn = nullptr;
     QVector<QToolButton *> m_sizeButtons;
+    QSlider *m_mosaicSizeSlider = nullptr;
+    QLabel *m_mosaicSizeLabel = nullptr;
+    QToolButton *m_mosaicRectBtn = nullptr;
+    QFrame *m_colorSep = nullptr;
     QVector<QPushButton *> m_colorSwatches;
     QPushButton *m_customColorBtn = nullptr;
 };

@@ -1,4 +1,5 @@
 #include "AppConfig.h"
+#include "AnnotationModel.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -155,7 +156,13 @@ AppConfig AppConfig::load() {
         }
         ToolStyle ts;
         ts.color = c;
-        ts.sizePreset = qBound(0, st.value(QStringLiteral("size")).toInt(1), 2);
+        if (static_cast<ToolType>(tool) == ToolType::Mosaic) {
+            // 滑杆档位单独存 mosaicSize，旧版的 3/6 档 size 不再沿用。
+            ts.sizePreset = qBound(0, st.value(QStringLiteral("mosaicSize")).toInt(kMosaicDefaultLevel),
+                                   kMosaicSizeLevels - 1);
+        } else {
+            ts.sizePreset = qBound(0, st.value(QStringLiteral("size")).toInt(1), 2);
+        }
         ts.filled = st.value(QStringLiteral("filled")).toBool(false);
         cfg.toolStyles.insert(tool, ts);
     }
@@ -214,9 +221,11 @@ bool AppConfig::save() const {
 
     QJsonObject styles;
     for (auto it = toolStyles.cbegin(); it != toolStyles.cend(); ++it) {
+        const bool mosaic = static_cast<ToolType>(it.key()) == ToolType::Mosaic;
         styles.insert(QString::number(it.key()), QJsonObject{
             {QStringLiteral("color"), it.value().color.name(QColor::HexRgb)},
-            {QStringLiteral("size"), qBound(0, it.value().sizePreset, 2)},
+            {mosaic ? QStringLiteral("mosaicSize") : QStringLiteral("size"),
+             qBound(0, it.value().sizePreset, maxSizePresetFor(static_cast<ToolType>(it.key())))},
             {QStringLiteral("filled"), it.value().filled}});
     }
     obj.insert(QStringLiteral("toolStyles"), styles);

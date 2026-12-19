@@ -84,6 +84,7 @@ CaptureOverlay::CaptureOverlay(const CapturedDesktop &captured,
       m_hudFont(QStringLiteral("Noto Sans CJK SC")),
       m_currentColor(config.defaultColor.isValid() ? config.defaultColor : QColor(0xFF, 0x3B, 0x30)),
       m_sizePreset(qBound(0, config.sizePreset, 2)) {
+    // 马赛克有 6 档，其余工具 3 档；按当前工具在 selectSizePreset/applyRememberedStyle 中再收紧。
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_DeleteOnClose, true);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
@@ -281,10 +282,27 @@ QRect CaptureOverlay::currentSelectedItemDirtyRect() const {
     return {};
 }
 
+ToolType CaptureOverlay::styleTargetTool() const {
+    if (m_textEditor && m_textEditor->isVisible()) {
+        return ToolType::Text;
+    }
+    if (m_selectedItemId != -1) {
+        if (const AnnotationItem *it = m_annotations.findItem(m_selectedItemId)) {
+            return it->type;
+        }
+    }
+    return m_activeTool;
+}
+
+// 马赛克的“整块”开关存放在 m_shapeFilled（按工具记住）；按住 Shift 临时反转。
+bool CaptureOverlay::mosaicRectMode(Qt::KeyboardModifiers mods) const {
+    return m_shapeFilled != bool(mods & Qt::ShiftModifier);
+}
+
 QRect CaptureOverlay::currentMosaicCursorDirtyRect() const {
     if (m_hasSelection && m_activeTool == ToolType::Mosaic &&
         m_selection.normalized().contains(m_lastMousePos) &&
-        !(QApplication::keyboardModifiers() & Qt::ShiftModifier)) {
+        !mosaicRectMode(QApplication::keyboardModifiers())) {
         const qreal r = AnnotationItem{0, ToolType::Mosaic, m_currentColor, m_sizePreset}.mosaicBrushWidth() * 0.5;
         return QRectF(m_lastMousePos.x() - r - 4.0,
                       m_lastMousePos.y() - r - 4.0,
@@ -631,7 +649,7 @@ void CaptureOverlay::setupToolbarUi() {
         {ToolType::Line, QStringLiteral("直线 (4 / L，按住 Shift 锁定 45°)")},
         {ToolType::Pen, QStringLiteral("画笔涂鸦 (5 / B)")},
         {ToolType::Highlighter, QStringLiteral("荧光马克笔 (6 / H)")},
-        {ToolType::Mosaic, QStringLiteral("马赛克打码 (7 / M，涂抹打码；按住 Shift 矩形框打码)")},
+        {ToolType::Mosaic, QStringLiteral("马赛克打码 (7 / M；拖动下方滑杆或滚轮调大小；“整块”开关或按住 Shift 框选整块打码)")},
         {ToolType::Counter, QStringLiteral("序号标注 ①②③ (8 / N，按下拖动可拉出指向尖角)")},
         {ToolType::Text, QStringLiteral("文字批注 (9 / T，支持中文输入法，双击已有文字可重编)")},
     };
@@ -770,6 +788,44 @@ void CaptureOverlay::setupToolbarUi() {
         m_sizeButtons.append(sBtn);
     }
 
+    m_mosaicSizeLabel = new QLabel(m_styleBar);
+    m_mosaicSizeLabel->setStyleSheet(QStringLiteral("color: #E2E8F0; font-size: 12px; padding: 0 2px;"));
+    m_mosaicSizeLabel->setFixedWidth(64);
+    styleLayout->addWidget(m_mosaicSizeLabel);
+
+    m_mosaicSizeSlider = new QSlider(Qt::Horizontal, m_styleBar);
+    m_mosaicSizeSlider->setRange(0, kMosaicSizeLevels - 1);
+    m_mosaicSizeSlider->setFixedWidth(180);
+    m_mosaicSizeSlider->setFocusPolicy(Qt::NoFocus);
+    m_mosaicSizeSlider->setToolTip(QStringLiteral("拖动调整马赛克大小（也可在选区内滚动鼠标滚轮）"));
+    m_mosaicSizeSlider->setStyleSheet(QStringLiteral(
+        "QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,60); border-radius: 2px; }"
+        "QSlider::sub-page:horizontal { background: #38BDF8; border-radius: 2px; }"
+        "QSlider::handle:horizontal { background: #FFFFFF; width: 14px; height: 14px;"
+        "  margin: -5px 0; border-radius: 7px; }"));
+    connect(m_mosaicSizeSlider, &QSlider::valueChanged, this, [this](int v) {
+        if (v != m_sizePreset) {
+            selectSizePreset(v);
+        }
+    });
+    styleLayout->addWidget(m_mosaicSizeSlider);
+
+    m_mosaicRectBtn = new QToolButton(m_styleBar);
+    m_mosaicRectBtn->setCheckable(true);
+    m_mosaicRectBtn->setText(QStringLiteral("整块"));
+    m_mosaicRectBtn->setFixedHeight(26);
+    m_mosaicRectBtn->setToolTip(QStringLiteral("开：拖出矩形整块打码；关：涂抹打码（按住 Shift 临时切换）"));
+    connect(m_mosaicRectBtn, &QToolButton::toggled, this, [this](bool checked) {
+        if (m_shapeFilled == checked) {
+            return;
+        }
+        m_shapeFilled = checked;
+        persistCurrentStyle();
+        requestSmartRepaint();
+        setFocus();
+    });
+    styleLayout->addWidget(m_mosaicRectBtn);
+
     m_fillToggleBtn = new QToolButton(m_styleBar);
     m_fillToggleBtn->setCheckable(true);
     m_fillToggleBtn->setIcon(createActionIcon(QStringLiteral("fill"), iconWhite));
@@ -795,10 +851,10 @@ void CaptureOverlay::setupToolbarUi() {
     });
     styleLayout->addWidget(m_fillToggleBtn);
 
-    auto *styleSep = new QFrame(m_styleBar);
-    styleSep->setObjectName(QStringLiteral("sepLine"));
-    styleSep->setFrameShape(QFrame::VLine);
-    styleLayout->addWidget(styleSep);
+    m_colorSep = new QFrame(m_styleBar);
+    m_colorSep->setObjectName(QStringLiteral("sepLine"));
+    m_colorSep->setFrameShape(QFrame::VLine);
+    styleLayout->addWidget(m_colorSep);
 
     for (const QColor &col : kPaletteColors) {
         auto *cBtn = new QPushButton(m_styleBar);
@@ -842,8 +898,24 @@ void CaptureOverlay::updateToolbarState() {
     if (m_undoBtn) m_undoBtn->setEnabled(m_annotations.canUndo());
     if (m_redoBtn) m_redoBtn->setEnabled(m_annotations.canRedo());
 
+    const bool mosaicStyle = (styleTargetTool() == ToolType::Mosaic);
     for (int i = 0; i < m_sizeButtons.size(); ++i) {
+        m_sizeButtons.at(i)->setVisible(!mosaicStyle);
         m_sizeButtons.at(i)->setChecked(i == m_sizePreset);
+    }
+    if (m_mosaicSizeSlider) {
+        m_mosaicSizeSlider->setVisible(mosaicStyle);
+        m_mosaicSizeLabel->setVisible(mosaicStyle);
+        if (mosaicStyle) {
+            const QSignalBlocker block(m_mosaicSizeSlider);
+            m_mosaicSizeSlider->setValue(m_sizePreset);
+            const AnnotationItem probe{0, ToolType::Mosaic, m_currentColor, m_sizePreset};
+            m_mosaicSizeLabel->setText(QStringLiteral("大小 %1").arg(qRound(probe.mosaicBrushWidth())));
+        }
+    }
+    if (m_mosaicRectBtn) {
+        m_mosaicRectBtn->setVisible(mosaicStyle);
+        m_mosaicRectBtn->setChecked(m_shapeFilled);
     }
 
     const bool showFill = (m_activeTool == ToolType::Rectangle || m_activeTool == ToolType::Ellipse);
@@ -869,6 +941,9 @@ void CaptureOverlay::updateToolbarState() {
     }
     if (m_customColorBtn) {
         m_customColorBtn->setVisible(showColors);
+    }
+    if (m_colorSep) {
+        m_colorSep->setVisible(showColors);
     }
 
     if (m_styleBar) {
@@ -950,10 +1025,15 @@ void CaptureOverlay::selectTool(ToolType tool) {
 void CaptureOverlay::applyRememberedStyle(ToolType tool) {
     const auto it = m_config.toolStyles.constFind(static_cast<int>(tool));
     if (it == m_config.toolStyles.cend()) {
+        m_sizePreset = qBound(0, m_sizePreset, maxSizePresetFor(tool));
+        if (tool == ToolType::Mosaic) {
+            m_shapeFilled = false;
+            m_sizePreset = kMosaicDefaultLevel;
+        }
         return;
     }
     m_currentColor = it->color.isValid() ? it->color : m_currentColor;
-    m_sizePreset = qBound(0, it->sizePreset, 2);
+    m_sizePreset = qBound(0, it->sizePreset, maxSizePresetFor(tool));
     m_shapeFilled = it->filled;
 }
 
@@ -970,7 +1050,7 @@ void CaptureOverlay::persistCurrentStyle() {
         m_config.toolStyles.insert(tool, ToolStyle{m_currentColor, m_sizePreset, m_shapeFilled});
     }
     m_config.defaultColor = m_currentColor;
-    m_config.sizePreset = m_sizePreset;
+    m_config.sizePreset = qBound(0, m_sizePreset, 2);
     emit styleChanged(tool, m_currentColor, m_sizePreset, m_shapeFilled);
 }
 
@@ -1000,7 +1080,7 @@ void CaptureOverlay::selectColor(const QColor &color) {
 }
 
 void CaptureOverlay::selectSizePreset(int preset) {
-    m_sizePreset = qBound(0, preset, 2);
+    m_sizePreset = qBound(0, preset, maxSizePresetFor(styleTargetTool()));
 
     if (m_textEditor && m_textEditor->isVisible()) {
         QFont f(QStringLiteral("Noto Sans CJK SC"));
@@ -1507,7 +1587,7 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event) {
             m_previewItem.start = m_lastMousePos;
             m_previewItem.end = m_lastMousePos;
             if (m_activeTool == ToolType::Mosaic) {
-                m_previewItem.mosaicIsRect = (event->modifiers() & Qt::ShiftModifier);
+                m_previewItem.mosaicIsRect = mosaicRectMode(event->modifiers());
                 if (!m_previewItem.mosaicIsRect) {
                     m_previewItem.points.append(m_lastMousePos);
                 }
@@ -1752,10 +1832,11 @@ void CaptureOverlay::mouseDoubleClickEvent(QMouseEvent *event) {
 void CaptureOverlay::wheelEvent(QWheelEvent *event) {
     if (m_activeTool != ToolType::None || m_selectedItemId != -1) {
         const int delta = event->angleDelta().y();
-        if (delta > 0 && m_sizePreset < 2) {
-            selectSizePreset(m_sizePreset + 1);
+        const int step = (styleTargetTool() == ToolType::Mosaic) ? 2 : 1;
+        if (delta > 0 && m_sizePreset < maxSizePresetFor(styleTargetTool())) {
+            selectSizePreset(m_sizePreset + step);
         } else if (delta < 0 && m_sizePreset > 0) {
-            selectSizePreset(m_sizePreset - 1);
+            selectSizePreset(qMax(0, m_sizePreset - step));
         }
         event->accept();
         return;

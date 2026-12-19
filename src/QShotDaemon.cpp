@@ -323,7 +323,7 @@ void QShotDaemon::executeInteractiveCapture() {
     connect(m_activeOverlay, &CaptureOverlay::styleChanged, this,
             [this](int tool, const QColor &color, int sizePreset, bool filled) {
                 m_config.defaultColor = color;
-                m_config.sizePreset = sizePreset;
+                m_config.sizePreset = qBound(0, sizePreset, 2);
                 if (tool > 0) {
                     m_config.toolStyles.insert(tool, ToolStyle{color, sizePreset, filled});
                 }

@@ -66,8 +66,9 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock, int ph
     // deterministic function of the hidden text, so it can be brute-forced (Depix-style) or
     // reversed by ML models. Here a block's colour never comes from its own pixels:
     //  1. the grid gets a random offset;
-    //  2. each block takes the mean of a large window (>= ~64 logical px, wider than several
-    //     characters and lines), which wipes out glyph-level detail;
+    //  2. blocks are grouped into large cells (>= ~96 logical px, wider than several characters
+    //     and lines, with a random phase); every block in a cell shares the cell's mean, so
+    //     nothing about where the ink sits inside the cell survives;
     //  3. that mean is quantised to coarse steps, so tiny residual differences vanish;
     //  4. strong random noise is added per block and never stored.
     // The output carries at most the coarse background tone of the area, not the content.
@@ -76,7 +77,9 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock, int ph
     const int offY = int(rng->bounded(b));
     const int cols = (w + offX + b - 1) / b;
     const int rows = (h + offY + b - 1) / b;
-    const int radius = qMax(1, int(std::ceil((qreal(qMax(physicalWindow, b)) / b - 1.0) / 2.0)));
+    const int cell = qMax(2, int(std::ceil(qreal(qMax(physicalWindow, b)) / b)));
+    const int cellOffR = int(rng->bounded(cell));
+    const int cellOffC = int(rng->bounded(cell));
     constexpr int kQuant = 24;
     constexpr int kNoise = 18;
 
@@ -118,14 +121,18 @@ QImage createPixelatedPhysicalImage(const QImage &src, int physicalBlock, int ph
         if (yEnd <= yStart) {
             continue;
         }
-        const int r0 = qMax(0, r - radius), r1 = qMin(rows, r + radius + 1);
+        const int rCell = (r + cellOffR) / cell * cell - cellOffR;
+        const int r0 = qMax(0, rCell);
+        const int r1 = qMin(rows, rCell + cell);
         for (int c = 0; c < cols; ++c) {
             const int xStart = qMax(0, c * b - offX);
             const int xEnd = qMin(w, (c + 1) * b - offX);
             if (xEnd <= xStart) {
                 continue;
             }
-            const int c0 = qMax(0, c - radius), c1 = qMin(cols, c + radius + 1);
+            const int cCell = (c + cellOffC) / cell * cell - cellOffC;
+            const int c0 = qMax(0, cCell);
+            const int c1 = qMin(cols, cCell + cell);
             const quint64 n = rect(satN, r0, c0, r1, c1);
             if (n == 0) {
                 continue;
@@ -166,13 +173,14 @@ qreal AnnotationItem::fontSizePt() const {
 }
 
 int AnnotationItem::mosaicBlockLogical() const {
-    static const int kBlocks[3] = {10, 16, 24};
-    return kBlocks[qBound(0, sizePreset, 2)];
+    // Tiles grow with the brush: about half the brush width, 12..140 logical px.
+    return qBound(12, qRound(mosaicBrushWidth() * 0.45), 140);
 }
 
 qreal AnnotationItem::mosaicBrushWidth() const {
-    static const qreal kBrush[3] = {16.0, 28.0, 44.0};
-    return kBrush[qBound(0, sizePreset, 2)];
+    // Exponential scale so the slider feels even: 20 px at the left end, 400 px at the right.
+    const qreal t = qreal(qBound(0, sizePreset, kMosaicSizeLevels - 1)) / (kMosaicSizeLevels - 1);
+    return qRound(20.0 * std::pow(20.0, t));
 }
 
 void AnnotationItem::translate(const QPointF &delta) {
@@ -481,8 +489,11 @@ const QImage &AnnotationModel::pixelatedImageForBlock(int logicalBlockSize) cons
         ? (qreal(m_basePhysicalImage.width()) / m_logicalSize.width())
         : 1.0;
     const int physBlock = qMax(3, qRound(logicalBlockSize * sx));
+    if (m_mosaicCache.size() >= 3) {
+        m_mosaicCache.clear(); // each entry is a full-screen image; dragging the slider makes many
+    }
     auto inserted = m_mosaicCache.insert(
-        logicalBlockSize, createPixelatedPhysicalImage(m_basePhysicalImage, physBlock, qRound(64.0 * sx)));
+        logicalBlockSize, createPixelatedPhysicalImage(m_basePhysicalImage, physBlock, qRound(96.0 * sx)));
     return inserted.value();
 }
 
